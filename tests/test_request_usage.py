@@ -176,3 +176,54 @@ class RequestUsageTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(InferenceError, "invalid_tool_calls") as error:
             await collect_stream(events())
         self.assertEqual(error.exception.usage, {"total_tokens": 5})
+
+    async def test_capped_stream_and_chat_share_the_same_retry_offer(self):
+        route = Route("m", "https://example.invalid", "k")
+        for streaming in (False, True):
+            async with Client({"default": route}, retries=3) as client:
+                with (
+                    patch.object(client, "_client", return_value=None),
+                    patch(
+                        "yawn_inference.client.asyncio.sleep", new_callable=AsyncMock
+                    ),
+                    patch(
+                        "yawn_inference.transport.request_completion",
+                        side_effect=InferenceError("server", usage={"total_tokens": 2}),
+                    ) as send,
+                    self.assertRaisesRegex(InferenceError, "budget") as error,
+                ):
+                    request = Request((), max_tokens=4, token_budget=5)
+                    if streaming:
+                        await collect_stream(client.stream(request))
+                    else:
+                        await client.complete(request)
+                self.assertEqual(
+                    [call.args[1]["max_tokens"] for call in send.await_args_list],
+                    [4, 3, 1],
+                )
+                self.assertEqual(error.exception.usage, {"total_tokens": 6})
+                self.assertEqual(client.usage, {"total_tokens": 6})
+                self.assertEqual(request.max_tokens, 4)
+
+    async def test_rejected_retry_keeps_prior_charge(self):
+        class Transport:
+            complete = AsyncMock(
+                side_effect=InferenceError("server", usage={"total_tokens": 2})
+            )
+
+        async with Client(
+            {"default": Route("m", "https://example.invalid", "k")},
+            transport=Transport(),
+            retries=1,
+        ) as client:
+            with (
+                patch("yawn_inference.client.asyncio.sleep", new_callable=AsyncMock),
+                self.assertRaisesRegex(InferenceError, "revoked") as error,
+            ):
+                await client.complete(
+                    Request(
+                        (), token_budget=5, current=AsyncMock(side_effect=[True, False])
+                    )
+                )
+            self.assertEqual(error.exception.usage, {"total_tokens": 2})
+            Transport.complete.assert_awaited_once()

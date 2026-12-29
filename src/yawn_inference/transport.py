@@ -164,7 +164,9 @@ class Endpoint:
         self.first_text_seconds = None
         client = self.client
         guarded = self.current is not None or request.current is not None
-        if (guarded or self.disable_retries) and getattr(client, "max_retries", 0):
+        if (
+            guarded or self.disable_retries or request.token_budget is not None
+        ) and getattr(client, "max_retries", 0):
             # Hidden SDK retries cannot recheck access. Leave the shared client intact.
             client = client.with_options(max_retries=0)
         return client, deadline
@@ -236,6 +238,9 @@ class Endpoint:
                     responses=self.responses,
                     timeout=remaining,
                 )
+            except InferenceError as exc:
+                self.usage.update(exc.usage)
+                raise
             except Exception as exc:
                 if self._native:
                     from .deepseek import is_input_refusal
@@ -243,7 +248,12 @@ class Endpoint:
                     if is_input_refusal(getattr(exc, "status_code", None), str(exc)):
                         raise InferenceError("content_filter") from None
                     raise
-                if choice is None or not tool_choice_unsupported(exc):
+                # A rejection with no bill cannot fund an unmetered second request.
+                if (
+                    request.token_budget is not None
+                    or choice is None
+                    or not tool_choice_unsupported(exc)
+                ):
                     raise
                 self.without_choice = True
                 if self.pool is not None:

@@ -142,26 +142,40 @@ class Client:
                 return replace(reply, usage=combine_usage(prior, reply.usage))
             except Exception as exc:  # noqa: BLE001 - normalize vendor and custom transport errors
                 counts = exc.usage if isinstance(exc, InferenceError) else {}
-                prior = combine_usage(prior, counts)
-                await self._retry(exc, attempt, deadline, usage=prior)
+                request, prior = await self._retry(
+                    request, exc, attempt, deadline, prior, counts
+                )
         raise InferenceError("unavailable")
 
     async def _retry(
         self,
+        request: Request,
         exc: Exception,
         attempt: int,
         deadline: float,
+        prior: dict[str, int] | None,
+        charge: dict[str, int],
         *,
-        usage: dict[str, int],
         published: bool = False,
-    ) -> None:
+    ) -> tuple[Request, dict[str, int]]:
         kind = classify_llm_error(exc)
+        if kind in {"revoked", "closed"} and not charge:
+            raise InferenceError(kind, usage=prior) from None
+        usage = combine_usage(prior, charge)
         if published or attempt >= self._retries or kind not in TRANSIENT_ERRORS:
             raise InferenceError(kind, usage=usage) from None
+        if request.token_budget is not None:
+            spent = charge.get("total_tokens")
+            if type(spent) is not int or spent < 0:
+                raise InferenceError("usage_missing", usage=usage) from None
+            if spent >= request.token_budget:
+                raise InferenceError("budget", usage=usage) from None
+            request = replace(request, token_budget=request.token_budget - spent)
         delay = max(0.2 * 2**attempt, retry_after_seconds(exc) or 0)
         if delay >= deadline - time.monotonic():
             raise InferenceError(kind, usage=usage) from None
         await asyncio.sleep(delay)
+        return request, usage
 
     async def stream(
         self, request: Request, *, route: str = "default"
@@ -205,8 +219,7 @@ class Client:
             except Exception as exc:  # noqa: BLE001 - normalize vendor and custom transport errors
                 if isinstance(exc, InferenceError):
                     record(exc.usage)
-                prior = combine_usage(prior, usage)
                 # Even a usage-only chunk is observable. Never replay a partial stream.
-                await self._retry(
-                    exc, attempt, deadline, usage=prior, published=published
+                request, prior = await self._retry(
+                    request, exc, attempt, deadline, prior, usage, published=published
                 )
