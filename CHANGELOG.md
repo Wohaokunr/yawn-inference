@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.10 — local candidate
+
+- Read trailing usage before rejecting a DeepSeek stream for interrupted generation or invalid structured output. Once a usage event has been published, the client will not restart the stream.
+- Expose request-scoped counts on `InferenceError.usage`. Non-streaming retries return only counts known across all attempts, including when the final attempt fails. Client counters retain all reported charges.
+
 ## 0.1.9 — local candidate
 
 - Keep request guards in the caller's task through retries and stream reads. Check forced tool names after provider fallback and account for trailing usage on rejected streams.
