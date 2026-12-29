@@ -46,3 +46,11 @@ if __name__ == "__main__":
 Apache-2.0, carried forward from the source project. See LICENSE and ORIGIN.md.
 
 yawn_inference.retry.complete_with_retry handles classified non-streaming outcomes with a monotonic retry deadline. The caller controls authorization and per-call cancellation.
+
+## DeepSeek routes
+
+Use the configured HTTPS API root, `/v1` or `/beta` and the exact model ID. No probes, model rewrites, uploads or failover are implicit. `model_capabilities(base_url, model)` describes Flash (including its two documented aliases) and V4 Pro. Allow image/file inputs explicitly in `Route.modalities` where authorized. Pass file IDs obtained from the same account. Audio uses the separate ASR API.
+
+`Request(thinking=..., reasoning_effort=...)` normalizes native effort levels and ignores ineffective sampling. Chat forced tools disable thinking for that request. Use `json_object` with JSON instructions and an example in the prompt, or choose Responses explicitly for JSON Schema. A malformed or blank object fails without publishing partial JSON. Tool calls are only executable after a successful finish. Use the adapter to replay the entire tool batch. Private replay is bound to the endpoint, provider, credential, model and API. Do not log wire bodies or store continuation objects.
+
+For streams, collect the final status and usage even after seeing text. `Endpoint.first_text_seconds` measures the first non-whitespace text delta from dispatch, excluding reasoning. The SDK pool disables nested retries for Client. Retry delays respect the total deadline and server headers. Cache counts are reported tokens, and reasoning and safety tokens are subsets of output. Never add those subsets to total cost.

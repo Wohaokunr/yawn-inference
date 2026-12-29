@@ -24,19 +24,19 @@ def _prompt_cache_usage(usage: object | None) -> tuple[int | None, int | None]:
     prompt_tokens = _usage_value(usage, "prompt_tokens", "input_tokens")
     deepseek_hit = _usage_value(usage, "prompt_cache_hit_tokens")
     deepseek_miss = _usage_value(usage, "prompt_cache_miss_tokens")
-    if isinstance(deepseek_hit, int) or isinstance(deepseek_miss, int):
-        return (
-            int(deepseek_hit) if isinstance(deepseek_hit, int) else None,
-            int(deepseek_miss) if isinstance(deepseek_miss, int) else None,
-        )
     details = _usage_value(usage, "prompt_tokens_details", "input_tokens_details")
-    cached = _usage_value(details, "cached_tokens") if details else None
-    hit = int(cached) if isinstance(cached, int) else None
-    miss = (
-        max(int(prompt_tokens) - hit, 0)
-        if isinstance(prompt_tokens, int) and hit is not None
-        else None
+    cached = (
+        deepseek_hit
+        if deepseek_hit is not None
+        else _usage_value(details, "cached_tokens")
     )
+    hit = cached if type(cached) is int and cached >= 0 else None
+    miss = deepseek_miss if type(deepseek_miss) is int and deepseek_miss >= 0 else None
+    if type(prompt_tokens) is int:
+        if miss is None and hit is not None and prompt_tokens >= hit:
+            miss = prompt_tokens - hit
+        elif hit is None and miss is not None and prompt_tokens >= miss:
+            hit = prompt_tokens - miss
     return hit, miss
 
 
@@ -56,6 +56,7 @@ def usage_tokens(response: object | None) -> dict[str, int]:
         "cache_miss_tokens": miss,
         "cache_write_tokens": _usage_value(inputs, "cache_write_tokens"),
         "reasoning_tokens": _usage_value(outputs, "reasoning_tokens"),
+        "safety_tokens": _usage_value(outputs, "safety_tokens"),
     }
     counts = {
         key: value for key, value in values.items() if type(value) is int and value >= 0

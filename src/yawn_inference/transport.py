@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import time
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
@@ -89,6 +90,7 @@ class Endpoint:
     params: dict[str, Any] = field(default_factory=dict, init=False)
     response: Any = field(default=None, init=False)
     usage: dict[str, int] = field(default_factory=dict, init=False)
+    first_text_seconds: float | None = field(default=None, init=False)
 
     def __post_init__(self) -> None:
         url = self.base_url or str(getattr(self.client, "base_url", ""))
@@ -156,6 +158,10 @@ class Endpoint:
         self, request: Request, *, route: str = "completion"
     ) -> AsyncGenerator[Delta, None]:
         """The timeout bounds stream acquisition and each idle interval."""
+        started = time.monotonic()
+        self.first_text_seconds = None
+        structured = self._native and _json_mode(request)
+        fragments: list[str] = []
         stream = await self._send(request, route, stream=True)
         try:
             async for part in response_deltas(
@@ -166,6 +172,18 @@ class Endpoint:
                 replay=self._native and bool(request.tools),
             ):
                 self.usage.update(part.usage)
+                if part.text:
+                    if self.first_text_seconds is None and part.text.strip():
+                        self.first_text_seconds = time.monotonic() - started
+                    if structured:
+                        fragments.append(part.text)
+                        continue
+                if part.finish and self._native:
+                    _check_finish(part.finish)
+                    if structured and part.finish == "stop":
+                        text = "".join(fragments)
+                        _validate_object(text)
+                        yield Delta(text=text)
                 yield part
         finally:
             await stream.close()
@@ -193,6 +211,10 @@ class Endpoint:
         ):
             raise InferenceError("invalid_tool_calls")
         result = message_result(choice.message, choice.finish_reason, self.usage)
+        if self._native:
+            _check_finish(result.finish)
+            if result.finish == "stop" and not result.calls and _json_mode(request):
+                _validate_object(result.text)
         reasoning = getattr(choice.message, "reasoning_content", None)
         if (
             replay
@@ -202,6 +224,28 @@ class Endpoint:
         ):
             result = replace(result, continuation=ChatReplay(self._scope, reasoning))
         return result
+
+
+def _check_finish(finish: str) -> None:
+    if finish in {"aborted", "insufficient_system_resource"}:
+        raise InferenceError("server")
+    if finish not in {"stop", "tool_calls", "length", "content_filter"}:
+        raise InferenceError("incomplete")
+
+
+def _json_mode(request: Request) -> bool:
+    return (request.response_format or {}).get("type") == "json_object"
+
+
+def _validate_object(text: str) -> None:
+    if not text.strip():
+        raise InferenceError("empty")
+    try:
+        value = json.loads(text)
+    except (ValueError, RecursionError):
+        raise InferenceError("invalid_json") from None
+    if not isinstance(value, dict):
+        raise InferenceError("invalid_json")
 
 
 def message_result(
@@ -230,7 +274,7 @@ def message_result(
             raise InferenceError("invalid_tool_calls")
         calls.append(Invocation(identity, name, args))
     return Completion(
-        getattr(message, "content", None) or "",
+        (getattr(message, "content", None) or "") if reason != "content_filter" else "",
         tuple(calls),
         reason,
         usage or {},
@@ -272,6 +316,12 @@ async def response_deltas(
             if chunk.type in {"response.failed", "response.incomplete", "error"}:
                 if usage := usage_tokens(getattr(chunk, "response", None)):
                     yield Delta(usage=usage)
+                details = getattr(
+                    getattr(chunk, "response", None), "incomplete_details", None
+                )
+                if getattr(details, "reason", None) == "content_filter":
+                    yield Delta(finish="content_filter")
+                    return
                 raise InferenceError("incomplete")
             if chunk.type == "response.output_text.delta":
                 has_text |= bool(chunk.delta)

@@ -18,6 +18,7 @@ import httpx
 
 from .capabilities import ModelCapabilities
 from .errors import InferenceError
+from .usage import usage_tokens
 
 logger = logging.getLogger(__name__)
 ParseMode = Literal["text_recognition", "rich_layout_recognition"]
@@ -164,12 +165,15 @@ class ChatResult:
         for choice in frame.get("choices", []):
             delta = choice.get("delta") or {}
             self._content.append(delta.get("content") or "")
-            self._reasoning.append(delta.get("reasoning_content") or "")
+            if delta.get("reasoning_content") is not None:
+                self._reasoning.append(delta["reasoning_content"])
             if (choice.get("server_tool_event") or {}).get(
                 "type"
             ) == "step_reasoning_done":
                 self._reasoning.clear()
-            if choice.get("finish_reason"):
+            if delta.get("refusal"):
+                self.finish_reason = "content_filter"
+            if choice.get("finish_reason") and self.finish_reason != "content_filter":
                 self.finish_reason = choice["finish_reason"]
                 self.title = delta.get("title") or ""
                 for key in ("server_tool_calls", "annotations"):
@@ -182,8 +186,8 @@ class ChatResult:
             self.title = ""
         elif self.finish_reason in {"stop", "length"}:
             self.message["content"] = "".join(self._content)
-            if reasoning := "".join(self._reasoning):
-                self.message["reasoning_content"] = reasoning
+            if self._reasoning:
+                self.message["reasoning_content"] = "".join(self._reasoning)
         else:
             raise DeepSeekError("stream_interrupted")
 
@@ -194,11 +198,7 @@ class ChatResult:
             url = citation.get("url")
             if safe_url(url):
                 citations.append({"url": url, "title": citation.get("title") or url})
-        usage = {
-            key: self.usage[key]
-            for key in ("prompt_tokens", "completion_tokens", "total_tokens")
-            if isinstance(self.usage.get(key), int)
-        }
+        usage = usage_tokens({"usage": self.usage})
         tools = self.usage.get("server_tool_use") or {}
         usage.update(
             {
@@ -350,9 +350,9 @@ class DeepSeekClient:
                     continue
                 payload = line[5:].strip()
                 if payload == "[DONE]":
-                    result.finish()
                     if self._on_usage:
                         self._on_usage("deepseek_chat", {"usage": result.usage})
+                    result.finish()
                     return result
                 try:
                     result.apply(json.loads(payload))

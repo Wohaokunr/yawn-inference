@@ -80,12 +80,22 @@ class Delta:
     continuation: object = field(default=None, repr=False, compare=False)
 
 
+@dataclass(slots=True, repr=False)
+class _CallParts:
+    id: str = ""
+    name: str = ""
+    arguments: list[str] = field(default_factory=list)
+
+    def assemble(self) -> Invocation:
+        return Invocation(self.id, self.name, "".join(self.arguments))
+
+
 class StreamCollector:
     """Accumulate interleaved call arguments by index, before exposing any call."""
 
     def __init__(self) -> None:
         self._text: list[str] = []
-        self._calls: dict[int, Invocation] = {}
+        self._calls: dict[int, _CallParts] = {}
         self._usage: dict[str, int] = {}
         self._finish: str | None = None
         self._continuation: object = None
@@ -102,14 +112,15 @@ class StreamCollector:
         if delta.index is not None:
             if type(delta.index) is not int or delta.index < 0:
                 raise InferenceError("invalid_tool_calls")
-            previous = self._calls.get(delta.index, Invocation("", "", ""))
-            if delta.call_id and previous.id and delta.call_id != previous.id:
+            call = self._calls.get(delta.index)
+            if call is None:
+                call = self._calls[delta.index] = _CallParts()
+            if delta.call_id and call.id and delta.call_id != call.id:
                 raise InferenceError("invalid_tool_calls")
-            self._calls[delta.index] = Invocation(
-                delta.call_id or previous.id,
-                previous.name + delta.name,
-                previous.arguments + delta.arguments,
-            )
+            call.id = delta.call_id or call.id
+            call.name += delta.name
+            if delta.arguments:
+                call.arguments.append(delta.arguments)
         if delta.continuation is not None:
             self._continuation = delta.continuation
         self._usage.update(delta.usage)
@@ -119,13 +130,15 @@ class StreamCollector:
     def result(self) -> Completion:
         if not self._finish:
             raise InferenceError("stream_interrupted")
-        calls = tuple(self._calls[k] for k in sorted(self._calls))
-        if self._finish not in {"stop", "tool_calls"}:
-            calls = ()
+        success = self._finish in {"stop", "tool_calls"}
+        if success and self._calls and max(self._calls) != len(self._calls) - 1:
+            raise InferenceError("invalid_tool_calls")
         return Completion(
-            "".join(self._text),
-            calls,
+            "".join(self._text) if self._finish != "content_filter" else "",
+            tuple(self._calls[k].assemble() for k in range(len(self._calls)))
+            if success
+            else (),
             self._finish,
             dict(self._usage),
-            self._continuation,
+            self._continuation if success else None,
         )

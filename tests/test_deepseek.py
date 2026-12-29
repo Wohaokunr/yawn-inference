@@ -176,3 +176,131 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sent[0]["reasoning_effort"], "low")
         self.assertEqual(sent[1]["messages"][1]["reasoning_content"], "fixture-state")
         self.assertNotIn("fixture-state", json.dumps(sent[2:]))
+
+    async def test_interleaved_stream_and_last_chunk_usage(self):
+        from yawn_inference import StreamCollector
+
+        calls = [
+            {
+                "index": 1,
+                "id": "b",
+                "type": "function",
+                "function": {"name": "read", "arguments": "{"},
+            },
+            {
+                "index": 0,
+                "id": "a",
+                "type": "function",
+                "function": {"name": "read", "arguments": "{}"},
+            },
+        ]
+        frames = [
+            {"reasoning_content": "one"},
+            {"reasoning_content": "two", "tool_calls": calls},
+            {"tool_calls": [{"index": 1, "function": {"arguments": "}"}}]},
+            {},
+        ]
+
+        def respond(request):
+            events = []
+            for index, delta in enumerate(frames):
+                last = index == len(frames) - 1
+                row = {
+                    "id": "test",
+                    "model": MODEL,
+                    "created": 1,
+                    "object": "chat.completion.chunk",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": delta,
+                            "finish_reason": "tool_calls" if last else None,
+                        }
+                    ],
+                }
+                if last:
+                    row["usage"] = {
+                        "prompt_tokens": 10,
+                        "prompt_cache_hit_tokens": 8,
+                        "completion_tokens": 4,
+                        "completion_tokens_details": {
+                            "reasoning_tokens": 2,
+                            "safety_tokens": 1,
+                        },
+                    }
+                events.append("data: " + json.dumps(row))
+            return httpx2.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                text="\n\n".join([": keep-alive", *events, "data: [DONE]", ""]),
+            )
+
+        async with AsyncOpenAI(
+            api_key="fixture",
+            base_url=URL,
+            http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(respond)),
+        ) as sdk:
+            ep = Endpoint(sdk, MODEL, 2)
+            state = StreamCollector()
+            async for part in ep.stream(Request(TEXT, (READ,))):
+                state.feed(part)
+            value = state.result()
+            self.assertIsNone(ep.first_text_seconds)
+            self.assertEqual(
+                [(c.id, c.arguments) for c in value.calls], [("a", "{}"), ("b", "{}")]
+            )
+            self.assertEqual(value.continuation.reasoning_content, "onetwo")
+            self.assertEqual(
+                value.usage,
+                {
+                    "prompt_tokens": 10,
+                    "cached_tokens": 8,
+                    "cache_miss_tokens": 2,
+                    "total_tokens": 14,
+                    "completion_tokens": 4,
+                    "reasoning_tokens": 2,
+                    "safety_tokens": 1,
+                },
+            )
+
+    async def test_failed_output_does_not_look_successful(self):
+        from types import SimpleNamespace as NS
+        from unittest.mock import AsyncMock
+
+        ep = Endpoint(
+            NS(chat=NS(completions=NS(create=AsyncMock()))), MODEL, 2, base_url=URL
+        )
+        for finish, text, kind in (
+            ("aborted", "partial", "server"),
+            ("insufficient_system_resource", "x", "server"),
+            ("stop", "   ", "empty"),
+            ("stop", "{oops", "invalid_json"),
+        ):
+            ep.client.chat.completions.create.return_value = NS(
+                choices=[NS(message=NS(content=text), finish_reason=finish)],
+                usage={"total_tokens": 7},
+            )
+            with self.assertRaisesRegex(InferenceError, kind):
+                await ep.complete(
+                    Request(TEXT, response_format={"type": "json_object"})
+                )
+            self.assertEqual(ep.usage, {"total_tokens": 7})
+
+    async def test_backoff_cannot_outlive_budget(self):
+        import time
+        from types import SimpleNamespace as NS
+        from unittest.mock import AsyncMock
+
+        from yawn_inference.retry import complete_with_retry, retry_after_seconds
+
+        error = Exception()
+        error.response = NS(headers={"retry-after": "3", "retry-after-ms": "25000"})
+        delay = retry_after_seconds(error)
+        self.assertEqual(delay, 25)
+        task = AsyncMock(
+            return_value=NS(
+                retry_after=delay, error_kind="rate_limited", retryable=True
+            )
+        )
+        await complete_with_retry(task, deadline=time.monotonic() + 30, pause=0)
+        task.assert_awaited_once()

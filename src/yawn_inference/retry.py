@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import math
 import time
 from collections.abc import Awaitable, Callable
+from email.utils import parsedate_to_datetime
 from typing import TypeVar
 
 T = TypeVar("T")
@@ -24,6 +26,7 @@ RETRY_PAUSE_SECONDS: dict[str, float] = {
 DEFAULT_RETRY_PAUSE_SECONDS = 1.0
 # 再试至少要留这么多时间给模型，否则试了也只是再超时一次。
 MIN_RETRY_WINDOW_SECONDS = 15.0
+_MAX_RETRY_DELAY = 120.0
 
 
 def error_kind(result: object) -> str:
@@ -41,6 +44,27 @@ def should_retry(result: object) -> bool:
     if isinstance(retryable, bool) and getattr(result, "error_kind", ""):
         return retryable
     return str(getattr(result, "outcome", "")) in _LEGACY_RETRY_OUTCOMES
+
+
+def retry_after_seconds(exc: BaseException) -> float | None:
+    """Read the public HTTP headers, including rate limits longer than our budget."""
+    headers = getattr(getattr(exc, "response", None), "headers", {})
+    for name, scale in (("retry-after-ms", 1000), ("retry-after", 1)):
+        raw = headers.get(name)
+        if not raw:
+            continue
+        try:
+            delay = float(raw) / scale
+        except ValueError:
+            if scale != 1:
+                continue
+            try:
+                delay = parsedate_to_datetime(raw).timestamp() - time.time()
+            except (TypeError, ValueError, OverflowError):
+                continue
+        if math.isfinite(delay) and delay >= 0:
+            return delay
+    return None
 
 
 def retry_pause(result: object) -> float:
@@ -67,6 +91,12 @@ async def complete_with_retry(
         if not should_retry(result):
             break
         wait = retry_pause(result) if pause is None else max(pause, 0.0)
+        hint = getattr(result, "retry_after", None)
+        if hint is not None:
+            # Never shorten a server delay to fit a turn or park a worker indefinitely.
+            if hint > _MAX_RETRY_DELAY:
+                break
+            wait = max(wait, hint)
         if (
             deadline is not None
             and time.monotonic() + wait + MIN_RETRY_WINDOW_SECONDS > deadline
@@ -90,6 +120,7 @@ __all__ = [
     "RETRY_PAUSE_SECONDS",
     "complete_with_retry",
     "error_kind",
+    "retry_after_seconds",
     "retry_pause",
     "should_retry",
 ]

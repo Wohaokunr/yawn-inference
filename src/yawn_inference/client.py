@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 from .clients import ClientPool
 from .errors import InferenceError, classify_llm_error
-from .retry import TRANSIENT_ERRORS
+from .retry import TRANSIENT_ERRORS, retry_after_seconds
 from .transport import Endpoint
 
 if TYPE_CHECKING:
@@ -123,9 +123,10 @@ class Client:
         kind = exc.kind if isinstance(exc, InferenceError) else classify_llm_error(exc)
         if published or attempt >= self._retries or kind not in TRANSIENT_ERRORS:
             raise InferenceError(kind) from None
-        await asyncio.sleep(
-            min(0.2 * 2**attempt, max(0.0, deadline - time.monotonic()))
-        )
+        delay = max(0.2 * 2**attempt, retry_after_seconds(exc) or 0)
+        if delay >= deadline - time.monotonic():
+            raise InferenceError(kind) from None
+        await asyncio.sleep(delay)
 
     async def stream(
         self, request: Request, *, route: str = "default"
