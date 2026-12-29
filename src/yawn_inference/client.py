@@ -107,6 +107,8 @@ class Client:
             await request.check_access()
             self._check_open()
             try:
+                if request.on_attempt:
+                    request.on_attempt()
                 reply = await self._transport.complete(route, request, timeout)
             except InferenceError as exc:
                 self.usage.update(exc.usage)

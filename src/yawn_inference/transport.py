@@ -196,6 +196,8 @@ class Endpoint:
         client, deadline = self._start(request)
         self.params = decision_params(route, self.model, request.messages, questions)
         remaining = await self._authorize(request, deadline)
+        if request.on_attempt:
+            request.on_attempt()
         self.response = await asyncio.wait_for(
             client.decisions.create(**self.params), remaining
         )
@@ -226,6 +228,8 @@ class Endpoint:
             )
             remaining = await self._authorize(request, deadline)
             try:
+                if request.on_attempt:
+                    request.on_attempt()
                 return await request_completion(
                     client,
                     self.params,

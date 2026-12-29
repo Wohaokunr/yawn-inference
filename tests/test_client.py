@@ -91,8 +91,12 @@ class Tests(unittest.IsolatedAsyncioTestCase):
                     ],
                 ),
             ):
-                first = await client.complete(Request(()))
+                attempts = []
+                first = await client.complete(
+                    Request((), on_attempt=lambda: attempts.append(1))
+                )
                 second = await client.complete(Request(()))
+                self.assertEqual(attempts, [1, 1])
             self.assertEqual(first.usage, {"total_tokens": 10})
             self.assertEqual(second.usage, {"total_tokens": 2})
             self.assertEqual(client.usage["total_tokens"], 12)
