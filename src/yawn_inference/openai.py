@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 from typing import TYPE_CHECKING, Any
@@ -12,7 +13,6 @@ from pydantic import PrivateAttr
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from openai.types.chat import ChatCompletionToolParam
     from openai.types.responses import Response
 
 
@@ -252,8 +252,8 @@ def decision_values(
 
 
 def without_tool_choice(
-    tools: list[ChatCompletionToolParam], tool_choice: object
-) -> list[ChatCompletionToolParam]:
+    tools: list[dict[str, Any]], tool_choice: object
+) -> list[dict[str, Any]]:
     """不能用 tool_choice 时的等价工具表：none → 不带工具；指定函数 → 只带它。"""
 
     if isinstance(tool_choice, dict):
@@ -261,7 +261,7 @@ def without_tool_choice(
         return [
             tool
             for tool in tools
-            if str((tool.get("function") or {}).get("name") or "") == name  # pyright: ignore[reportAttributeAccessIssue]
+            if str((tool.get("function") or {}).get("name") or "") == name
         ]
     if tool_choice == "none":
         return []
@@ -287,3 +287,63 @@ def multimodal_unsupported(error: BaseException) -> bool:
         "unsupported content type",
     )
     return any(marker in text for marker in markers)
+
+
+def decision_params(
+    task: str, model: str, messages: Sequence[Any], questions: list[dict[str, Any]]
+) -> dict[str, Any]:
+    params = {"model": model, "questions": questions, "input": input_items(messages)}
+    params["prompt_cache_key"] = prefix_key(task, model, messages, settings=params)
+    return params
+
+
+async def request_decision(
+    client: Any, params: dict[str, Any], timeout: float
+) -> tuple[Any, dict[str, float | bool | str] | None]:
+    response = await asyncio.wait_for(client.decisions.create(**params), timeout)
+    return response, decision_values(response.answers, params["questions"])
+
+
+async def probe(client: Any, api: str, model: str, timeout: float) -> bool:
+    """Exercise the configured protocol with a minimal, non-persistent request."""
+    if api == "decisions":
+        _, values = await request_decision(
+            client,
+            {
+                "model": model,
+                "input": "OK",
+                "questions": [
+                    {
+                        "type": "predicate",
+                        "name": "ok",
+                        "instructions": "Is the input OK?",
+                    }
+                ],
+            },
+            timeout,
+        )
+        return values is not None
+    if api == "responses":
+        response = await asyncio.wait_for(
+            client.responses.create(
+                model=model, input="Reply with OK.", store=False, max_output_tokens=128
+            ),
+            timeout,
+        )
+        return (
+            not response.error
+            and response.status in {None, "completed"}
+            and bool(response.output_text.strip())
+        )
+    if api != "chat":
+        raise ValueError("Unknown protocol")
+    chat = await asyncio.wait_for(
+        client.chat.completions.create(
+            model=model,
+            messages=[{"role": "user", "content": "Reply with OK."}],
+            stream=False,
+            max_tokens=8,
+        ),
+        timeout,
+    )
+    return bool(chat.choices and (chat.choices[0].message.content or "").strip())

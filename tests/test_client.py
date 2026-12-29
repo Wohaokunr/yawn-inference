@@ -5,6 +5,7 @@ from yawn_inference import (
     Client,
     Completion,
     Delta,
+    Endpoint,
     InferenceError,
     Request,
     Route,
@@ -23,6 +24,60 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         for batch in ([], [call, call], [SimpleNamespace(id="", function=fn)]):
             with self.assertRaisesRegex(InferenceError, "invalid_tool_calls"):
                 message_result(SimpleNamespace(tool_calls=batch), "tool_calls")
+
+    async def test_choice_fallback_rechecks_permission_and_preserves_input(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        tools = tuple(
+            {"type": "function", "function": {"name": name}}
+            for name in ("read", "finish")
+        )
+        request = Request((), tools, tool_choice=tools[1])
+        choice = SimpleNamespace(
+            message=SimpleNamespace(content="ok"), finish_reason="stop"
+        )
+        success = SimpleNamespace(choices=[choice], usage={"total_tokens": 9})
+        for allowed in (True, False):
+            create = AsyncMock(
+                side_effect=[Exception("unsupported tool_choice"), success]
+            )
+            client = SimpleNamespace(
+                chat=SimpleNamespace(completions=SimpleNamespace(create=create))
+            )
+            gate = AsyncMock(side_effect=[True, allowed])
+            endpoint = Endpoint(client, "example", 1, current=gate)
+            if allowed:
+                reply = await endpoint.complete(request)
+                self.assertEqual(reply.usage, {"total_tokens": 9})
+                self.assertEqual(create.await_args.kwargs["tools"], list(tools[1:]))
+                self.assertNotIn("tool_choice", endpoint.params)
+            else:
+                with self.assertRaisesRegex(InferenceError, "revoked"):
+                    await endpoint.complete(request)
+                create.assert_awaited_once()
+            self.assertEqual(gate.await_count, 2)
+            self.assertEqual(request.tools, tools)
+
+    async def test_rejected_batch_preserves_usage(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, patch
+
+        choice = SimpleNamespace(
+            message=SimpleNamespace(tool_calls=[None]), finish_reason="length"
+        )
+        response = SimpleNamespace(choices=[choice], usage={"total_tokens": 7})
+        client = Client({"default": Route("m", "https://example.invalid", "k")})
+        with (
+            patch.object(client, "_client", return_value=None),
+            patch(
+                "yawn_inference.transport.request_completion",
+                AsyncMock(return_value=response),
+            ),
+            self.assertRaisesRegex(InferenceError, "invalid_tool_calls"),
+        ):
+            await client.complete(Request(()))
+        self.assertEqual(client.usage["total_tokens"], 7)
 
     async def test_usage_before_terminal_error(self):
         from types import SimpleNamespace

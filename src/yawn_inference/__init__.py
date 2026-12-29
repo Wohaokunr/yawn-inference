@@ -4,25 +4,33 @@ from .client import Client, Transport
 from .clients import ClientPool, ProviderUnavailableError, new_client
 from .errors import InferenceError, classify_llm_error
 from .model import Completion, Delta, Invocation, Request, Route, StreamCollector
-from .transport import message_result, request_completion, response_deltas
+from .transport import (
+    Endpoint,
+    message_result,
+    request_completion,
+    request_params,
+    response_deltas,
+)
 from .usage import usage_tokens
 
 __all__ = [
     "Client",
-    "Transport",
     "ClientPool",
-    "ProviderUnavailableError",
-    "new_client",
-    "InferenceError",
-    "classify_llm_error",
     "Completion",
     "Delta",
+    "Endpoint",
+    "InferenceError",
     "Invocation",
+    "ProviderUnavailableError",
     "Request",
     "Route",
     "StreamCollector",
+    "Transport",
+    "classify_llm_error",
     "message_result",
+    "new_client",
     "request_completion",
+    "request_params",
     "response_deltas",
     "usage_tokens",
 ]

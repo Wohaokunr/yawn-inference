@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import KW_ONLY, dataclass, field
 from typing import Any, Literal
 
 from .errors import InferenceError
@@ -31,9 +31,15 @@ class Route:
 @dataclass(frozen=True, slots=True)
 class Request:
     messages: tuple[dict[str, Any], ...] = field(repr=False)
-    tools: tuple[dict[str, Any], ...] = ()
+    tools: tuple[dict[str, Any], ...] = field(default=(), repr=False)
     max_tokens: int | None = None
     modalities: frozenset[str] = frozenset({"text"})
+    _: KW_ONLY
+    tool_choice: str | dict[str, Any] | None = None
+    temperature: float | None = None
+    reasoning_effort: str | None = None
+    response_format: dict[str, Any] | None = field(default=None, repr=False)
+    extra_body: dict[str, Any] | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True, slots=True)

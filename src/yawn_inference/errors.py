@@ -28,6 +28,8 @@ def classify_llm_error(exc: BaseException) -> str:
     只看异常类型、HTTP 状态码和服务商自己的报错文字，不碰用户消息。
     """
 
+    if isinstance(exc, InferenceError):
+        return exc.kind
     if isinstance(exc, asyncio.TimeoutError):
         return "timeout"
     from openai import APIConnectionError, APITimeoutError

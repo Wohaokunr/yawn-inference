@@ -78,7 +78,7 @@ class StreamTests(unittest.IsolatedAsyncioTestCase):
         with (
             patch.object(client, "_client", return_value=None),
             patch(
-                "yawn_inference.client.request_completion",
+                "yawn_inference.transport.request_completion",
                 side_effect=[first, second, third],
             ) as request,
             patch("yawn_inference.client.asyncio.sleep", new_callable=AsyncMock),

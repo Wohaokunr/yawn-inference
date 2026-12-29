@@ -6,13 +6,13 @@ import asyncio
 import math
 import time
 from collections import Counter
+from contextlib import aclosing
 from typing import TYPE_CHECKING, Any, Protocol
 
 from .clients import ClientPool
 from .errors import InferenceError, classify_llm_error
 from .retry import TRANSIENT_ERRORS
-from .transport import message_result, request_completion, response_deltas
-from .usage import usage_tokens
+from .transport import Endpoint
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Mapping
@@ -26,25 +26,6 @@ class Transport(Protocol):
     async def complete(
         self, route: Route, request: Request, timeout: float
     ) -> Completion: ...
-
-
-def _params(route: Route, request: Request, *, stream: bool) -> dict[str, Any]:
-    args: dict[str, Any] = {
-        "model": route.model,
-        "messages": list(request.messages),
-        "stream": stream,
-    }
-    if request.tools:
-        args["tools"] = list(request.tools)
-    if request.max_tokens is not None:
-        args["max_tokens"] = request.max_tokens
-    if route.api == "responses":
-        from .openai import response_args
-
-        return response_args("completion", args)
-    if stream:
-        args["stream_options"] = {"include_usage": True}
-    return args
 
 
 class Client:
@@ -103,29 +84,17 @@ class Client:
     ) -> Completion:
         if self._transport is not None:
             return await self._transport.complete(route, request, timeout)
-        responses = route.api == "responses"
-        response = await request_completion(
+        endpoint = Endpoint(
             self._client(name, route),
-            _params(route, request, stream=False),
-            responses=responses,
-            timeout=timeout,
+            route.model,
+            timeout,
+            responses=route.api == "responses",
         )
-        if responses:
-            from .openai import response_completion
-
-            if response.error or response.status not in {
-                "completed",
-                "incomplete",
-                None,
-            }:
-                raise InferenceError("incomplete")
-            response = response_completion(response)
-        if not response.choices:
-            raise InferenceError("empty")
-        choice = response.choices[0]
-        return message_result(
-            choice.message, choice.finish_reason, usage_tokens(response)
-        )
+        try:
+            return await endpoint.complete(request)
+        except Exception:
+            self.usage.update(endpoint.usage)
+            raise
 
     async def complete(self, request: Request, *, route: str = "default") -> Completion:
         target = self._route(route, request)
@@ -170,18 +139,13 @@ class Client:
             if remaining <= 0:
                 raise InferenceError("timeout")
             try:
-                stream = await request_completion(
+                endpoint = Endpoint(
                     self._client(route, target),
-                    _params(target, request, stream=True),
+                    target.model,
+                    remaining,
                     responses=target.api == "responses",
-                    timeout=remaining,
                 )
-                try:
-                    reader = response_deltas(
-                        stream,
-                        responses=target.api == "responses",
-                        idle_timeout=remaining,
-                    )
+                async with aclosing(endpoint.stream(request)) as reader:
                     while True:
                         try:
                             part = await asyncio.wait_for(
@@ -195,8 +159,6 @@ class Client:
                             usage[key] = value
                         published = True
                         yield part
-                finally:
-                    await stream.close()
             except Exception as exc:  # noqa: BLE001 - normalize vendor and custom transport errors
                 # Even a usage-only chunk is observable. Never replay a partial stream.
                 await self._retry(exc, attempt, deadline, published=published)
