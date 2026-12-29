@@ -89,6 +89,8 @@ class Client:
             route.model,
             timeout,
             responses=route.api == "responses",
+            base_url=route.base_url,
+            provider=name,
         )
         try:
             return await endpoint.complete(request)
@@ -144,6 +146,8 @@ class Client:
                     target.model,
                     remaining,
                     responses=target.api == "responses",
+                    base_url=target.base_url,
+                    provider=route,
                 )
                 async with aclosing(endpoint.stream(request)) as reader:
                     while True:

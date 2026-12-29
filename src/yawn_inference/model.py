@@ -39,6 +39,7 @@ class Request:
     temperature: float | None = None
     reasoning_effort: str | None = None
     response_format: dict[str, Any] | None = field(default=None, repr=False)
+    thinking: Literal["enabled", "disabled"] | None = None
     extra_body: dict[str, Any] | None = field(default=None, repr=False)
 
 

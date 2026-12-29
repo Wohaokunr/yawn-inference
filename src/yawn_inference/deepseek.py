@@ -16,6 +16,9 @@ from urllib.parse import urlsplit
 import anyio
 import httpx
 
+from .capabilities import ModelCapabilities
+from .errors import InferenceError
+
 logger = logging.getLogger(__name__)
 ParseMode = Literal["text_recognition", "rich_layout_recognition"]
 
@@ -34,6 +37,82 @@ TRANSCRIPT_PREFIX = "〔本轮语音转写〕\n"
 _IMAGES = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
 _DOCUMENTS = {".pdf", ".doc", ".docx", ".ppt", ".pptx", ".bmp", ".tif", ".tiff"}
 _USER_DATA = {".txt", ".md", ".csv", ".json", ".xlsx", ".xls", ".epub", ".mobi"}
+
+
+_EFFORT = {
+    "minimal": "low",
+    "low": "low",
+    "medium": "high",
+    "high": "high",
+    "xhigh": "high",
+    "max": "max",
+    "ultra": "max",
+    "none": "none",
+}
+
+
+def configure_generation(
+    params: dict[str, Any], capabilities: ModelCapabilities, *, responses: bool
+) -> None:
+    """Normalize only the first-party Chat/Responses request, never the source."""
+    extra = dict(params.pop("extra_body", None) or {})
+    thinking = extra.pop("thinking", None) or {}
+    mode = thinking.get("type")
+    effort = extra.pop("reasoning_effort", params.pop("reasoning_effort", None))
+    if mode not in {None, "enabled", "disabled"} or (effort and effort not in _EFFORT):
+        raise InferenceError("bad_request")
+    choice = params.get("tool_choice")
+    # Chat rejects forced calls while thinking. Keep the full authorized tool prefix.
+    forced = not responses and (choice == "required" or isinstance(choice, dict))
+    enabled = not forced and (mode == "enabled" or (mode is None and effort != "none"))
+    if enabled:
+        if effort and effort != "none":
+            params["reasoning_effort"] = _EFFORT[effort]
+        params.pop("temperature", None)
+        for key in ("temperature", "presence_penalty", "frequency_penalty"):
+            extra.pop(key, None)
+    elif responses:
+        params["reasoning_effort"] = "none"
+    if not responses and (mode or forced or effort == "none"):
+        extra["thinking"] = {"type": "enabled" if enabled else "disabled"}
+    if "top_p" in extra:
+        if capabilities.thinking_top_p and enabled:
+            extra["top_p"] = max(0.95, extra["top_p"])
+        elif capabilities.thinking_top_p or enabled:
+            extra.pop("top_p")
+    if extra:
+        params["extra_body"] = extra
+    limit = params.get("max_tokens")
+    if (
+        limit is not None
+        and capabilities.max_output_tokens is not None
+        and not 1 <= limit <= capabilities.max_output_tokens
+    ):
+        raise InferenceError("bad_request")
+    fmt = params.get("response_format")
+    if not responses and fmt and fmt["type"] not in {"text", "json_object"}:
+        raise InferenceError("unsupported_format")
+    for index, message in enumerate(params["messages"]):
+        content = message.get("content")
+        if not isinstance(content, list):
+            continue
+        parts = []
+        for part in content:
+            kind = part.get("type")
+            if kind == "input_audio" or (
+                kind == "image_url" and not capabilities.image_input
+            ):
+                raise InferenceError("unsupported_modality")
+            if kind == "file":
+                data = part.get("file", part)
+                if not capabilities.file_input or (
+                    responses and not data.get("file_id")
+                ):
+                    raise InferenceError("unsupported_modality")
+                if not responses and "file" in part:
+                    part = {"type": "file", **data}
+            parts.append(part)
+        params["messages"][index] = {**message, "content": parts}
 
 
 class DeepSeekError(Exception):

@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import time
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
+from .capabilities import ModelCapabilities, model_capabilities
 from .errors import InferenceError
 from .model import Completion, Delta, Invocation, Request
 from .usage import usage_tokens
@@ -22,8 +24,11 @@ def request_params(
     responses: bool,
     stream: bool,
     task: str = "completion",
+    capabilities: ModelCapabilities | None = None,
+    scope: str = "",
 ) -> dict[str, Any]:
     """Encode the same request for a pooled client or an existing SDK connection."""
+    capabilities = capabilities or ModelCapabilities()
     params: dict[str, Any] = {
         "model": model,
         "messages": list(request.messages),
@@ -43,10 +48,25 @@ def request_params(
         value = getattr(request, key)
         if value is not None:
             params[key] = value
-    if responses:
-        from .openai import response_args
+    from .openai import chat_messages, response_args
 
-        return response_args(task, params)
+    if request.thinking is not None:
+        params["extra_body"] = {
+            **(request.extra_body or {}),
+            "thinking": {"type": request.thinking},
+        }
+    native = capabilities.protocol == "deepseek"
+    if native:
+        from .deepseek import configure_generation
+
+        configure_generation(params, capabilities, responses=responses)
+    if responses:
+        return response_args(task, params, scope=scope, native=native)
+    params["messages"] = chat_messages(
+        params["messages"],
+        scope=scope,
+        replay=native and bool(request.tools),
+    )
     if stream:
         params["stream_options"] = {"include_usage": True}
     return params
@@ -62,41 +82,33 @@ class Endpoint:
     responses: bool = False
     current: Callable[[], Awaitable[bool]] | None = None
     without_choice: bool = False
+    base_url: str = ""
+    provider: str = ""
+    capabilities: ModelCapabilities = field(init=False)
+    _scope: str = field(init=False)
     params: dict[str, Any] = field(default_factory=dict, init=False)
     response: Any = field(default=None, init=False)
     usage: dict[str, int] = field(default_factory=dict, init=False)
 
-    async def stream(
-        self, request: Request, *, route: str = "completion"
-    ) -> AsyncGenerator[Delta, None]:
-        """The timeout bounds stream acquisition and each idle interval."""
-        self.response = None
-        self.usage = {}
-        self.params = request_params(
-            self.model, request, responses=self.responses, stream=True, task=route
+    def __post_init__(self) -> None:
+        url = self.base_url or str(getattr(self.client, "base_url", ""))
+        self.capabilities = model_capabilities(url, self.model)
+        # A continuation must not follow a model, protocol, tenant or key change.
+        identity = (
+            self.provider,
+            url.rstrip("/"),
+            self.model,
+            self.responses,
+            getattr(self.client, "api_key", None),
         )
-        if self.current is not None and await self.current() is not True:
-            raise InferenceError("revoked")
-        stream = await request_completion(
-            self.client, self.params, responses=self.responses, timeout=self.timeout
-        )
-        try:
-            async for part in response_deltas(
-                stream, responses=self.responses, idle_timeout=self.timeout
-            ):
-                self.usage.update(part.usage)
-                yield part
-        finally:
-            await stream.close()
+        self._scope = hashlib.sha256(repr(identity).encode()).hexdigest()
 
-    async def complete(
-        self, request: Request, *, route: str = "completion"
-    ) -> Completion:
-        from .openai import (
-            response_completion,
-            tool_choice_unsupported,
-            without_tool_choice,
-        )
+    @property
+    def _native(self) -> bool:
+        return self.capabilities.protocol == "deepseek"
+
+    async def _send(self, request: Request, route: str, *, stream: bool) -> Any:
+        from .openai import tool_choice_unsupported, without_tool_choice
 
         deadline = time.monotonic() + self.timeout
         self.response = None
@@ -111,32 +123,67 @@ class Endpoint:
                     tool_choice=None,
                 )
                 choice = None
+            self.params = request_params(
+                self.model,
+                request,
+                responses=self.responses,
+                stream=stream,
+                task=route,
+                capabilities=self.capabilities,
+                scope=self._scope,
+            )
             if self.current is not None and await self.current() is not True:
                 raise InferenceError("revoked")
-            self.params = request_params(
-                self.model, request, responses=self.responses, stream=False, task=route
-            )
             try:
-                raw = await request_completion(
+                return await request_completion(
                     self.client,
                     self.params,
                     responses=self.responses,
                     timeout=deadline - time.monotonic(),
                 )
             except Exception as exc:
+                if self._native:
+                    from .deepseek import is_input_refusal
+
+                    if is_input_refusal(getattr(exc, "status_code", None), str(exc)):
+                        raise InferenceError("content_filter") from None
+                    raise
                 if choice is None or not tool_choice_unsupported(exc):
                     raise
                 self.without_choice = True
-                continue
-            break
 
+    async def stream(
+        self, request: Request, *, route: str = "completion"
+    ) -> AsyncGenerator[Delta, None]:
+        """The timeout bounds stream acquisition and each idle interval."""
+        stream = await self._send(request, route, stream=True)
+        try:
+            async for part in response_deltas(
+                stream,
+                responses=self.responses,
+                idle_timeout=self.timeout,
+                scope=self._scope,
+                replay=self._native and bool(request.tools),
+            ):
+                self.usage.update(part.usage)
+                yield part
+        finally:
+            await stream.close()
+
+    async def complete(
+        self, request: Request, *, route: str = "completion"
+    ) -> Completion:
+        from .openai import ChatReplay, response_completion
+
+        raw = await self._send(request, route, stream=False)
+        replay = self._native and bool(request.tools)
         self.usage = usage_tokens(raw)
         if self.responses:
             if raw.error or raw.status not in {"completed", "incomplete", None}:
                 raise InferenceError(
                     "server" if raw.status == "failed" else "incomplete"
                 )
-            raw = response_completion(raw)
+            raw = response_completion(raw, scope=self._scope, replay_text=replay)
         self.response = raw
         if not raw.choices:
             raise InferenceError("empty")
@@ -145,7 +192,16 @@ class Endpoint:
             choice.message, "tool_calls", None
         ):
             raise InferenceError("invalid_tool_calls")
-        return message_result(choice.message, choice.finish_reason, self.usage)
+        result = message_result(choice.message, choice.finish_reason, self.usage)
+        reasoning = getattr(choice.message, "reasoning_content", None)
+        if (
+            replay
+            and not self.responses
+            and isinstance(reasoning, str)
+            and result.finish in {"stop", "tool_calls"}
+        ):
+            result = replace(result, continuation=ChatReplay(self._scope, reasoning))
+        return result
 
 
 def message_result(
@@ -191,16 +247,25 @@ async def request_completion(
 
 
 async def response_deltas(
-    stream: Any, *, responses: bool, idle_timeout: float
+    stream: Any,
+    *,
+    responses: bool,
+    idle_timeout: float,
+    scope: str = "",
+    replay: bool = False,
 ) -> AsyncIterator[Delta]:
+    from .openai import ChatReplay
+
     source = stream.__aiter__()
+    reasoning: list[str] = []
+    finished = False
     has_text = False
     refused = False
     while True:
         try:
             chunk = await asyncio.wait_for(source.__anext__(), timeout=idle_timeout)
         except StopAsyncIteration:
-            if responses:
+            if not finished:
                 raise InferenceError("stream_interrupted") from None
             return
         if responses:
@@ -217,7 +282,9 @@ async def response_deltas(
                 final = chunk.response
                 items = getattr(final, "output", None)
                 if items:
-                    choice = response_completion(final).choices[0]
+                    choice = response_completion(
+                        final, scope=scope, replay_text=replay
+                    ).choices[0]
                     value = message_result(
                         choice.message, choice.finish_reason, usage_tokens(final)
                     )
@@ -243,8 +310,14 @@ async def response_deltas(
             yield Delta(usage=usage)
         if not chunk.choices:
             continue
+        if finished:
+            raise InferenceError("stream_after_finish")
         choice = chunk.choices[0]
         part = choice.delta
+        if replay and isinstance(
+            piece := getattr(part, "reasoning_content", None), str
+        ):
+            reasoning.append(piece)
         refused |= bool(getattr(part, "refusal", None))
         if not refused and (text := getattr(part, "content", None)):
             yield Delta(text=text)
@@ -259,4 +332,11 @@ async def response_deltas(
                 arguments=fn.arguments or "" if fn else "",
             )
         if finish := getattr(choice, "finish_reason", None):
-            yield Delta(finish="content_filter" if refused else finish)
+            finished = True
+            finish = "content_filter" if refused else finish
+            state = (
+                ChatReplay(scope, "".join(reasoning))
+                if reasoning and finish in {"stop", "tool_calls"}
+                else None
+            )
+            yield Delta(finish=finish, continuation=state)

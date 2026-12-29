@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from openai.types.chat import ChatCompletion, ChatCompletionMessage
@@ -16,22 +17,53 @@ if TYPE_CHECKING:
     from openai.types.responses import Response
 
 
+@dataclass(frozen=True, slots=True, repr=False)
+class ChatReplay:
+    scope: str
+    reasoning_content: str
+
+
 class _ResponseMessage(ChatCompletionMessage):
+    _scope: str = PrivateAttr(default="")
     _output: list[dict[str, Any]] = PrivateAttr(default_factory=list)
 
 
 class _AssistantTurn(dict[str, Any]):
     """回放项不属于消息字段，不能进聊天存储、Trace 或另一种协议。"""
 
-    output: list[dict[str, Any]]
+    output: list[dict[str, Any]] | None = None
+    reasoning: ChatReplay | None = None
+    scope: str = ""
 
 
 def assistant_turn(message: object, payload: dict[str, Any]) -> dict[str, Any]:
-    if not isinstance(message, _ResponseMessage):
-        return payload
-    turn = _AssistantTurn(payload)
-    turn.output = message._output
-    return turn
+    if isinstance(message, ChatReplay):
+        # An explicit legacy replay preference must not bypass the scope check.
+        payload.pop("reasoning_content", None)
+        turn = _AssistantTurn(payload)
+        turn.reasoning = message
+        return turn
+    if isinstance(message, _ResponseMessage) and message._output:
+        turn = _AssistantTurn(payload)
+        turn.output = message._output
+        turn.scope = message._scope
+        return turn
+    return payload
+
+
+def chat_messages(
+    messages: Sequence[Any], *, scope: str, replay: bool
+) -> list[dict[str, Any]]:
+    """Materialize private history only at dispatch, for the originating route."""
+    result = []
+    for msg in messages:
+        if isinstance(msg, _AssistantTurn):
+            state = msg.reasoning
+            msg = dict(msg)
+            if replay and state is not None and state.scope == scope:
+                msg["reasoning_content"] = state.reasoning_content
+        result.append(msg)
+    return result
 
 
 def _part(part: dict[str, Any]) -> dict[str, Any]:
@@ -50,10 +82,10 @@ def _part(part: dict[str, Any]) -> dict[str, Any]:
     return part
 
 
-def input_items(messages: Sequence[Any]) -> list[dict[str, Any]]:
+def input_items(messages: Sequence[Any], *, scope: str = "") -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
     for msg in messages:
-        if isinstance(msg, _AssistantTurn):
+        if isinstance(msg, _AssistantTurn) and msg.output and msg.scope == scope:
             items.extend(msg.output)
             continue
         role, content = msg["role"], msg.get("content")
@@ -108,18 +140,25 @@ def prefix_key(
     return hashlib.sha256(raw.encode()).hexdigest()
 
 
-def response_args(task: str, params: dict[str, Any]) -> dict[str, Any]:
+def response_args(
+    task: str, params: dict[str, Any], *, scope: str = "", native: bool = False
+) -> dict[str, Any]:
     """将 Chat 消息、工具、输出约束转换成 Responses 的公开字段。"""
 
     model, messages = params["model"], params["messages"]
     args: dict[str, Any] = {
         "model": model,
-        "input": input_items(messages),
-        "store": False,
+        "input": input_items(messages, scope=scope),
         "stream": params.get("stream", False),
     }
+    if not native:
+        args["store"] = False
+    elif params.get("extra_body"):
+        args["extra_body"] = params["extra_body"]
     if "max_tokens" in params:
-        args["max_output_tokens"] = max(16, params["max_tokens"])
+        args["max_output_tokens"] = (
+            params["max_tokens"] if native else max(16, params["max_tokens"])
+        )
     if "reasoning_effort" in params:
         args["reasoning"] = {"effort": params["reasoning_effort"]}
     # 未显式关闭推理的模型可能默认开启推理并拒绝采样参数。
@@ -137,18 +176,22 @@ def response_args(task: str, params: dict[str, Any]) -> dict[str, Any]:
         args["tools"] = [
             {"type": "function", "strict": False, **tool["function"]} for tool in tools
         ]
-        args["include"] = ["reasoning.encrypted_content"]
+        if not native:
+            args["include"] = ["reasoning.encrypted_content"]
         if choice := params.get("tool_choice"):
             args["tool_choice"] = (
                 {"type": "function", "name": choice["function"]["name"]}
                 if isinstance(choice, dict)
                 else choice
             )
-    args["prompt_cache_key"] = prefix_key(task, model, messages, settings=args)
+    if not native:
+        args["prompt_cache_key"] = prefix_key(task, model, messages, settings=args)
     return args
 
 
-def response_completion(response: Response) -> ChatCompletion:
+def response_completion(
+    response: Response, *, scope: str = "", replay_text: bool = False
+) -> ChatCompletion:
     """一次性转换输出。截断、拒答和失败都不能执行半截的工具调用。"""
 
     calls = []
@@ -186,7 +229,8 @@ def response_completion(response: Response) -> ChatCompletion:
             "tool_calls": calls or None,
         }
     )
-    if calls:
+    if calls or (replay_text and finish == "stop"):
+        message._scope = scope
         message._output = [
             i.model_dump(mode="json", exclude_none=True) for i in response.output
         ]
@@ -323,10 +367,19 @@ async def probe(client: Any, api: str, model: str, timeout: float) -> bool:
             timeout,
         )
         return values is not None
+    from .capabilities import model_capabilities
+
+    native = (
+        model_capabilities(str(getattr(client, "base_url", "")), model).protocol
+        == "deepseek"
+    )
     if api == "responses":
         response = await asyncio.wait_for(
             client.responses.create(
-                model=model, input="Reply with OK.", store=False, max_output_tokens=128
+                model=model,
+                input="Reply with OK.",
+                max_output_tokens=128,
+                **({"reasoning": {"effort": "none"}} if native else {"store": False}),
             ),
             timeout,
         )
@@ -343,6 +396,7 @@ async def probe(client: Any, api: str, model: str, timeout: float) -> bool:
             messages=[{"role": "user", "content": "Reply with OK."}],
             stream=False,
             max_tokens=8,
+            **({"extra_body": {"thinking": {"type": "disabled"}}} if native else {}),
         ),
         timeout,
     )
