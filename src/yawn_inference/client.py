@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import time
 from collections import Counter
 from typing import TYPE_CHECKING, Any, Protocol
@@ -13,7 +14,9 @@ from .transport import message_result, request_completion, response_deltas
 from .usage import usage_tokens
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Mapping
+    from collections.abc import AsyncGenerator, Mapping
+
+    from typing_extensions import Self
 
     from .model import Completion, Delta, Request, Route
 
@@ -38,6 +41,8 @@ def _params(route: Route, request: Request, *, stream: bool) -> dict[str, Any]:
         from .openai import response_args
 
         return response_args("completion", args)
+    if stream and request.max_tokens is not None:
+        args["stream_options"] = {"include_usage": True}
     return args
 
 
@@ -50,7 +55,12 @@ class Client:
         timeout: float = 45.0,
         retries: int = 0,
     ) -> None:
-        if timeout <= 0 or retries < 0:
+        if (
+            not math.isfinite(timeout)
+            or timeout <= 0
+            or type(retries) is not int
+            or retries < 0
+        ):
             raise ValueError("Invalid timeout or retry limit")
         self._routes = dict(routes)
         self._transport = transport
@@ -60,7 +70,7 @@ class Client:
         self.usage: Counter[str] = Counter()
         self._closed = False
 
-    async def __aenter__(self) -> Client:
+    async def __aenter__(self) -> Self:
         return self
 
     async def __aexit__(self, *args: object) -> None:
@@ -140,6 +150,8 @@ class Client:
                     "timeout",
                     "rate_limited",
                 }:
+                    if isinstance(exc, InferenceError):
+                        raise
                     raise InferenceError(kind) from None
                 await asyncio.sleep(
                     min(0.2 * 2**attempt, max(0.0, deadline - time.monotonic()))
@@ -151,7 +163,7 @@ class Client:
 
     async def stream(
         self, request: Request, *, route: str = "default"
-    ) -> AsyncIterator[Delta]:
+    ) -> AsyncGenerator[Delta, None]:
         target = self._route(route, request)
         if self._transport is not None:
             raise InferenceError("unsupported_stream")
@@ -176,9 +188,9 @@ class Client:
                     break
                 self.usage.update(part.usage)
                 yield part
-        except InferenceError:
-            raise
         except Exception as exc:
+            if isinstance(exc, InferenceError):
+                raise
             raise InferenceError(classify_llm_error(exc)) from None
         finally:
             if stream is not None:

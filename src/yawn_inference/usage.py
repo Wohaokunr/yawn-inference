@@ -57,4 +57,13 @@ def usage_tokens(response: object | None) -> dict[str, int]:
         "cache_write_tokens": _usage_value(inputs, "cache_write_tokens"),
         "reasoning_tokens": _usage_value(outputs, "reasoning_tokens"),
     }
-    return {key: value for key, value in values.items() if isinstance(value, int)}
+    counts = {
+        key: value for key, value in values.items() if type(value) is int and value >= 0
+    }
+    if (
+        values["total_tokens"] is None
+        and "prompt_tokens" in counts
+        and "completion_tokens" in counts
+    ):
+        counts["total_tokens"] = counts["prompt_tokens"] + counts["completion_tokens"]
+    return counts

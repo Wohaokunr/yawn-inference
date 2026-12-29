@@ -25,7 +25,11 @@ def message_result(
         identity = getattr(part, "id", None)
         name = getattr(fn, "name", None)
         args = getattr(fn, "arguments", None)
-        if not all(isinstance(value, str) for value in (identity, name, args)):
+        if (
+            not isinstance(identity, str)
+            or not isinstance(name, str)
+            or not isinstance(args, str)
+        ):
             raise InferenceError("invalid_tool_calls")
         calls.append(Invocation(identity, name, args))
     reason = finish or ("tool_calls" if calls else "stop")
@@ -54,6 +58,8 @@ async def response_deltas(
     stream: Any, *, responses: bool, idle_timeout: float
 ) -> AsyncIterator[Delta]:
     source = stream.__aiter__()
+    has_text = False
+    refused = False
     while True:
         try:
             chunk = await asyncio.wait_for(source.__anext__(), timeout=idle_timeout)
@@ -67,6 +73,7 @@ async def response_deltas(
                     yield Delta(usage=usage)
                 raise InferenceError("incomplete")
             if chunk.type == "response.output_text.delta":
+                has_text |= bool(chunk.delta)
                 yield Delta(text=chunk.delta)
             elif chunk.type == "response.completed":
                 from .openai import response_completion
@@ -78,6 +85,8 @@ async def response_deltas(
                     value = message_result(
                         choice.message, choice.finish_reason, usage_tokens(final)
                     )
+                    if not has_text and value.text and value.finish == "stop":
+                        yield Delta(text=value.text)
                     for index, call in enumerate(value.calls):
                         yield Delta(
                             index=index,
@@ -100,7 +109,8 @@ async def response_deltas(
             continue
         choice = chunk.choices[0]
         part = choice.delta
-        if text := getattr(part, "content", None):
+        refused |= bool(getattr(part, "refusal", None))
+        if not refused and (text := getattr(part, "content", None)):
             yield Delta(text=text)
         for call in getattr(part, "tool_calls", None) or ():
             if getattr(call, "type", None) not in {None, "function"}:
@@ -113,4 +123,4 @@ async def response_deltas(
                 arguments=fn.arguments or "" if fn else "",
             )
         if finish := getattr(choice, "finish_reason", None):
-            yield Delta(finish=finish)
+            yield Delta(finish="content_filter" if refused else finish)

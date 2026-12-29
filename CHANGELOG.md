@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.1 — local candidate
+
+Preserve final-only Responses text, reject unindexed stream fragments, and suppress tool calls on refusal. Request usage for budgeted chat streams and derive a total only when both input and output counts are known.
+
 ## 0.1.0 — local candidate
 
 Initial extraction. Asynchronous model routing, streaming and provider transports.

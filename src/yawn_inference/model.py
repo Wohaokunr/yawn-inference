@@ -81,11 +81,13 @@ class StreamCollector:
             raise InferenceError("stream_after_finish")
         if delta.text:
             self._text.append(delta.text)
+        if delta.index is None and (delta.call_id or delta.name or delta.arguments):
+            raise InferenceError("invalid_tool_calls")
         if delta.index is not None:
+            if type(delta.index) is not int or delta.index < 0:
+                raise InferenceError("invalid_tool_calls")
             previous = self._calls.get(delta.index, Invocation("", "", ""))
-            if delta.index < 0 or (
-                delta.call_id and previous.id and delta.call_id != previous.id
-            ):
+            if delta.call_id and previous.id and delta.call_id != previous.id:
                 raise InferenceError("invalid_tool_calls")
             self._calls[delta.index] = Invocation(
                 delta.call_id or previous.id,
