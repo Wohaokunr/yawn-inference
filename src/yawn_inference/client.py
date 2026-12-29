@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 from .clients import ClientPool
 from .errors import InferenceError, classify_llm_error
+from .retry import TRANSIENT_ERRORS
 from .transport import message_result, request_completion, response_deltas
 from .usage import usage_tokens
 
@@ -41,7 +42,7 @@ def _params(route: Route, request: Request, *, stream: bool) -> dict[str, Any]:
         from .openai import response_args
 
         return response_args("completion", args)
-    if stream and request.max_tokens is not None:
+    if stream:
         args["stream_options"] = {"include_usage": True}
     return args
 
@@ -138,28 +139,22 @@ class Client:
                     self._request(route, target, request, remaining),
                     remaining,
                 )
-            except Exception as exc:
-                kind = (
-                    exc.kind
-                    if isinstance(exc, InferenceError)
-                    else classify_llm_error(exc)
-                )
-                if attempt == self._retries or kind not in {
-                    "connection",
-                    "server",
-                    "timeout",
-                    "rate_limited",
-                }:
-                    if isinstance(exc, InferenceError):
-                        raise
-                    raise InferenceError(kind) from None
-                await asyncio.sleep(
-                    min(0.2 * 2**attempt, max(0.0, deadline - time.monotonic()))
-                )
+            except Exception as exc:  # noqa: BLE001 - normalize vendor and custom transport errors
+                await self._retry(exc, attempt, deadline)
             else:
                 self.usage.update(reply.usage)
                 return reply
         raise InferenceError("unavailable")
+
+    async def _retry(
+        self, exc: Exception, attempt: int, deadline: float, *, published: bool = False
+    ) -> None:
+        kind = exc.kind if isinstance(exc, InferenceError) else classify_llm_error(exc)
+        if published or attempt >= self._retries or kind not in TRANSIENT_ERRORS:
+            raise InferenceError(kind) from None
+        await asyncio.sleep(
+            min(0.2 * 2**attempt, max(0.0, deadline - time.monotonic()))
+        )
 
     async def stream(
         self, request: Request, *, route: str = "default"
@@ -168,30 +163,40 @@ class Client:
         if self._transport is not None:
             raise InferenceError("unsupported_stream")
         deadline = time.monotonic() + self._timeout
-        stream = None
-        try:
-            stream = await request_completion(
-                self._client(route, target),
-                _params(target, request, stream=True),
-                responses=target.api == "responses",
-                timeout=self._timeout,
-            )
-            reader = response_deltas(
-                stream, responses=target.api == "responses", idle_timeout=self._timeout
-            )
-            while True:
+        published = False
+        usage: dict[str, int] = {}
+        for attempt in range(self._retries + 1):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise InferenceError("timeout")
+            try:
+                stream = await request_completion(
+                    self._client(route, target),
+                    _params(target, request, stream=True),
+                    responses=target.api == "responses",
+                    timeout=remaining,
+                )
                 try:
-                    part = await asyncio.wait_for(
-                        reader.__anext__(), max(0, deadline - time.monotonic())
+                    reader = response_deltas(
+                        stream,
+                        responses=target.api == "responses",
+                        idle_timeout=remaining,
                     )
-                except StopAsyncIteration:
-                    break
-                self.usage.update(part.usage)
-                yield part
-        except Exception as exc:
-            if isinstance(exc, InferenceError):
-                raise
-            raise InferenceError(classify_llm_error(exc)) from None
-        finally:
-            if stream is not None:
-                await stream.close()
+                    while True:
+                        try:
+                            part = await asyncio.wait_for(
+                                reader.__anext__(), max(0, deadline - time.monotonic())
+                            )
+                        except StopAsyncIteration:
+                            return
+                        # Each chunk reports a snapshot, not an incremental charge.
+                        for key, value in part.usage.items():
+                            self.usage[key] += value - usage.get(key, 0)
+                            usage[key] = value
+                        published = True
+                        yield part
+                finally:
+                    await stream.close()
+            except Exception as exc:  # noqa: BLE001 - normalize vendor and custom transport errors
+                # Even a usage-only chunk is observable. Never replay a partial stream.
+                await self._retry(exc, attempt, deadline, published=published)

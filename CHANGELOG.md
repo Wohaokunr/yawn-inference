@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.2 — local candidate
+
+Retry transient stream failures only before the first event, using one deadline. Request chat usage even without an output cap and account for cumulative usage once. Export protocol fallback rules for hosts.
+
 ## 0.1.1 — local candidate
 
 Preserve final-only Responses text, reject unindexed stream fragments, and suppress tool calls on refusal. Request usage for budgeted chat streams and derive a total only when both input and output counts are known.

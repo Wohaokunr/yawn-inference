@@ -12,6 +12,7 @@ from pydantic import PrivateAttr
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
+    from openai.types.chat import ChatCompletionToolParam
     from openai.types.responses import Response
 
 
@@ -212,3 +213,41 @@ def response_completion(response: Response) -> ChatCompletion:
             else None,
         }
     )
+
+
+def without_tool_choice(
+    tools: list[ChatCompletionToolParam], tool_choice: object
+) -> list[ChatCompletionToolParam]:
+    """不能用 tool_choice 时的等价工具表：none → 不带工具；指定函数 → 只带它。"""
+
+    if isinstance(tool_choice, dict):
+        name = str((tool_choice.get("function") or {}).get("name") or "")
+        return [
+            tool
+            for tool in tools
+            if str((tool.get("function") or {}).get("name") or "") == name  # pyright: ignore[reportAttributeAccessIssue]
+        ]
+    if tool_choice == "none":
+        return []
+    return tools
+
+
+def tool_choice_unsupported(exc: Exception) -> bool:
+    status = getattr(exc, "status_code", None)
+    text = str(exc).lower()
+    return (status in {400, 422} or status is None) and "tool_choice" in text
+
+
+def multimodal_unsupported(error: BaseException) -> bool:
+    text = str(error).lower()
+    markers = (
+        "multimodal",
+        "vision",
+        "image_url",
+        "image input",
+        "does not support image",
+        "not support image",
+        "images are not supported",
+        "unsupported content type",
+    )
+    return any(marker in text for marker in markers)
