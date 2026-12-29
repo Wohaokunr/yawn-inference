@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.8 — local candidate
+
+- Share request capacity with a caller-owned `RequestQueue`. Both priorities consume the same timeout while waiting and release slots on cancellation.
+- Decode Responses terminal events and non-streaming completions through one path. Preserve final text alongside tool calls and distinguish output limits from refusals.
+- Stop retries after client closure. Reject unsolicited calls from custom transports while retaining reported usage.
+- Removed `Endpoint.chat_message()`, `openai.response_message()` and the direct Pydantic dependency. Read `Completion` fields and replay with `assistant_payload` instead.
+
 ## 0.1.7 — local candidate
 
 Run decisions, completions and streaming through the same guarded endpoint. Decode Responses directly to Completion. Reject disabled or malformed calls, account for usage before stream rejection and scope tool-choice fallback to a connection, model and protocol.

@@ -4,6 +4,22 @@ Asynchronous model routing, streaming and provider transports.
 
 Choose a Route explicitly. Each Client owns its own connections, credentials, retry budget and token counters. Client.complete requests a single answer. Client.stream can retry a transient failure up to the first event. A published stream is never restarted. Use StreamCollector to combine interleaved arguments before consuming calls. DeepSeek media support is in yawn_inference.deepseek. The SDK never executes a requested tool.
 
+## Sharing request capacity
+
+The caller owns one `RequestQueue` per shared capacity limit. Supply both positive integer limits. Here, interactive and background calls share six slots and background work may occupy up to four. The default priority is `"interactive"`. Cancellation and timeouts release acquired slots. Waiting counts against the supplied timeout.
+
+```python
+from yawn_inference import Endpoint, RequestQueue
+
+queue = RequestQueue(limit=6, background=4)
+
+async def summarize(sdk_client, model, request, timeout):
+    async with queue.slot(timeout, priority="background") as remaining:
+        return await Endpoint(sdk_client, model, remaining).complete(request)
+```
+
+For a shared `Client`, use `await asyncio.wait_for(client.complete(request), remaining)` inside the slot. For streaming, keep the slot until the reader closes. Use `queue.snapshot()` to read admission counts, timeouts and wait times by priority.
+
 ## Using an existing SDK connection
 
 Use one `Endpoint(sdk_client, model, timeout, responses=False)` per exchange. It borrows the connection and exposes the encoded parameters, response and usage for local observers. Treat all three as private. `complete(request)` and `stream(request)` share the same request options as Client. For streams the endpoint timeout applies to acquisition and each idle interval. Client additionally enforces a total deadline.
