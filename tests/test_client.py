@@ -9,10 +9,25 @@ from yawn_inference import (
     Request,
     Route,
     StreamCollector,
+    response_deltas,
 )
 
 
 class Tests(unittest.IsolatedAsyncioTestCase):
+    async def test_usage_before_terminal_error(self):
+        from types import SimpleNamespace
+
+        async def chunks():
+            yield SimpleNamespace(
+                type="response.failed", response={"usage": {"input_tokens": 7}}
+            )
+
+        stream = response_deltas(chunks(), responses=True, idle_timeout=1)
+        delta = await anext(stream)
+        self.assertEqual(delta.usage, {"prompt_tokens": 7})
+        with self.assertRaisesRegex(InferenceError, "incomplete"):
+            await anext(stream)
+
     async def test_isolation(self):
         class Transport:
             async def complete(self, route, request, timeout):

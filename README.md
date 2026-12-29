@@ -38,3 +38,5 @@ if __name__ == "__main__":
 ## License
 
 Apache-2.0, carried forward from the source project. See LICENSE and ORIGIN.md.
+
+yawn_inference.retry.complete_with_retry handles classified non-streaming outcomes with a monotonic retry deadline. The caller controls authorization and per-call cancellation.

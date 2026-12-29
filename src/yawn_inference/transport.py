@@ -63,6 +63,8 @@ async def response_deltas(
             return
         if responses:
             if chunk.type in {"response.failed", "response.incomplete", "error"}:
+                if usage := usage_tokens(getattr(chunk, "response", None)):
+                    yield Delta(usage=usage)
                 raise InferenceError("incomplete")
             if chunk.type == "response.output_text.delta":
                 yield Delta(text=chunk.delta)
