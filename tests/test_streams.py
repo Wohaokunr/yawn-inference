@@ -51,6 +51,11 @@ class StreamTests(unittest.IsolatedAsyncioTestCase):
                 if reason:
                     self.assertFalse(result.calls)
                     self.assertIsNone(result.continuation)
+        final.incomplete_details = None
+        with self.assertRaisesRegex(InferenceError, "incomplete"):
+            await collect_stream(
+                response_deltas(chunks(final), responses=True, idle_timeout=1)
+            )
 
     async def test_refused_stream_never_exposes_a_call(self):
         async def chunks():

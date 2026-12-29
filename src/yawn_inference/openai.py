@@ -238,7 +238,7 @@ def response_completion(
         why = getattr(response.incomplete_details, "reason", None)
         if refused or why == "content_filter":
             return Completion(finish="content_filter", usage=usage)
-        if why not in {None, "max_output_tokens", "max_messages"}:
+        if why not in {"max_output_tokens", "max_messages"}:
             raise InferenceError("incomplete")
         return Completion(finish="length", usage=usage)
     finish = "tool_calls" if calls else "stop"
