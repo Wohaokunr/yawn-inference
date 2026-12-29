@@ -17,6 +17,98 @@ from yawn_inference import (
 
 
 class Tests(unittest.IsolatedAsyncioTestCase):
+    def test_interrupted_chat_drops_calls_and_private_state_in_both_modes(self):
+        from types import SimpleNamespace
+
+        call = SimpleNamespace(
+            id="id", function=SimpleNamespace(name="write", arguments="{")
+        )
+        message = SimpleNamespace(content="partial", tool_calls=[call])
+        for finish in ("length", "content_filter"):
+            state = StreamCollector()
+            state.feed(
+                Delta(
+                    text="partial", index=0, call_id="id", name="write", arguments="{"
+                )
+            )
+            state.feed(Delta(finish=finish, continuation=object()))
+            result = message_result(message, finish)
+            self.assertEqual(result, state.result())
+            self.assertFalse(result.calls)
+            self.assertIsNone(result.continuation)
+            self.assertIsNone(state.result().continuation)
+
+    def test_edited_turn_cannot_reintroduce_old_calls_from_continuation(self):
+        from types import SimpleNamespace
+
+        from yawn_inference import assistant_payload
+        from yawn_inference.openai import input_items, response_completion
+
+        old = {
+            "type": "function_call",
+            "name": "read",
+            "call_id": "id",
+            "arguments": '{"k":1}',
+        }
+        item = SimpleNamespace(**old, model_dump=lambda **_: old)
+        raw = SimpleNamespace(
+            status="completed", incomplete_details=None, output=[item]
+        )
+        state = response_completion(raw, {}, scope="a").continuation
+        turn = assistant_payload(
+            "", [("id", "read", old["arguments"])], continuation=state
+        )
+        self.assertEqual(input_items([turn], scope="a"), [old])
+        turn["tool_calls"][0]["function"]["arguments"] = "{}"
+        changed = assistant_payload("", [("id", "read", "{}")], continuation=state)
+        for payload in (turn, changed):
+            self.assertEqual(
+                input_items([payload], scope="a"), [{**old, "arguments": "{}"}]
+            )
+        cleared = assistant_payload("", [], continuation=state)
+        self.assertEqual(input_items([cleared], scope="a"), [])
+
+    async def test_retry_usage_is_per_request_and_counts_each_bill_once(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, patch
+
+        def raw(finish, **usage):
+            msg = SimpleNamespace(content="ok")
+            choice = SimpleNamespace(message=msg, finish_reason=finish)
+            return SimpleNamespace(choices=[choice], usage=usage)
+
+        route = Route("deepseek-flash", "https://api.deepseek.com", "k")
+        async with Client({"default": route}, retries=1) as client:
+            with (
+                patch.object(client, "_client", return_value=None),
+                patch("yawn_inference.client.asyncio.sleep", new_callable=AsyncMock),
+                patch(
+                    "yawn_inference.transport.request_completion",
+                    side_effect=[
+                        raw("aborted", total_tokens=6),
+                        raw("stop", prompt_tokens=3, completion_tokens=1),
+                        raw("stop", total_tokens=2),
+                    ],
+                ),
+            ):
+                first = await client.complete(Request(()))
+                second = await client.complete(Request(()))
+            self.assertEqual(first.usage, {"total_tokens": 10})
+            self.assertEqual(second.usage, {"total_tokens": 2})
+            self.assertEqual(client.usage["total_tokens"], 12)
+
+    def test_output_cap_is_never_raised_to_a_provider_minimum(self):
+        from yawn_inference import request_params
+
+        for responses, field in ((True, "max_output_tokens"), (False, "max_tokens")):
+            params = request_params(
+                "m", Request((), max_tokens=3), responses=responses, stream=False
+            )
+            self.assertEqual(params[field], 3)
+        for invalid in (True, 0, -1):
+            with self.assertRaisesRegex(InferenceError, "bad_request"):
+                Request((), max_tokens=invalid)
+
     async def test_client_guard_uses_owner_and_rechecks_after_retry(self):
         from types import SimpleNamespace
         from unittest.mock import AsyncMock, patch

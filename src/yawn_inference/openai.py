@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from .errors import InferenceError
-from .model import Completion, Invocation
+from .model import ChatReplay, Completion, Invocation, assistant_payload
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -18,37 +18,48 @@ if TYPE_CHECKING:
 
 
 @dataclass(frozen=True, slots=True, repr=False)
-class ChatReplay:
-    scope: str
-    reasoning_content: str
-
-
-@dataclass(frozen=True, slots=True, repr=False)
 class _ResponseReplay:
     scope: str
     output: list[dict[str, Any]]
+    text: str
+    calls: tuple[Invocation, ...]
 
 
 class _AssistantTurn(dict[str, Any]):
     """回放项不属于消息字段，不能进聊天存储、Trace 或另一种协议。"""
 
-    output: list[dict[str, Any]] | None = None
-    reasoning: ChatReplay | None = None
-    scope: str = ""
+    state: ChatReplay | _ResponseReplay
+
+    def matches(self, scope: str) -> bool:
+        """A compacted or edited public turn supersedes its private wire state."""
+        state = self.state
+        calls = self.get("tool_calls") or ()
+        return (
+            state.scope == scope
+            and self.get("role") == "assistant"
+            and (self.get("content") or "") == state.text
+            and len(calls) == len(state.calls)
+            and all(
+                call["id"] == original.id
+                and call["function"]["name"] == original.name
+                and call["function"]["arguments"] == original.arguments
+                for call, original in zip(calls, state.calls)
+            )
+        )
 
 
 def assistant_turn(
     message: object, payload: dict[str, Any], *, include_reasoning: bool = False
 ) -> dict[str, Any]:
-    if isinstance(message, ChatReplay):
+    if isinstance(message, (ChatReplay, _ResponseReplay)):
+        # Low-level native replay can supply only a role and no call projection.
+        if message.calls and not payload.get("content") and "tool_calls" not in payload:
+            payload = assistant_payload(
+                message.text, ((c.id, c.name, c.arguments) for c in message.calls)
+            )
         turn = _AssistantTurn(payload)
-        turn.reasoning = message
-        return turn
-    if isinstance(message, _ResponseReplay):
-        turn = _AssistantTurn(payload)
-        turn.output = message.output
-        turn.scope = message.scope
-        return turn
+        turn.state = message
+        return turn if turn.matches(message.scope) else payload
     if include_reasoning and isinstance(
         reasoning := getattr(message, "reasoning_content", None), str
     ):
@@ -63,10 +74,11 @@ def chat_messages(
     result = []
     for msg in messages:
         if isinstance(msg, _AssistantTurn):
-            state = msg.reasoning
-            msg = dict(msg)
-            if replay and state is not None and state.scope == scope:
-                msg["reasoning_content"] = state.reasoning_content
+            state = msg.state
+            if replay and isinstance(state, ChatReplay) and msg.matches(scope):
+                msg = {**msg, "reasoning_content": state.reasoning_content}
+            else:
+                msg = dict(msg)
         result.append(msg)
     return result
 
@@ -90,8 +102,12 @@ def _part(part: dict[str, Any]) -> dict[str, Any]:
 def input_items(messages: Sequence[Any], *, scope: str = "") -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
     for msg in messages:
-        if isinstance(msg, _AssistantTurn) and msg.output and msg.scope == scope:
-            items.extend(msg.output)
+        if (
+            isinstance(msg, _AssistantTurn)
+            and isinstance(msg.state, _ResponseReplay)
+            and msg.matches(scope)
+        ):
+            items.extend(msg.state.output)
             continue
         role, content = msg["role"], msg.get("content")
         if role == "tool":
@@ -171,9 +187,7 @@ def response_args(
             or (params.get("tools") and item.get("content"))
         ]
     if "max_tokens" in params:
-        args["max_output_tokens"] = (
-            params["max_tokens"] if native else max(16, params["max_tokens"])
-        )
+        args["max_output_tokens"] = params["max_tokens"]
     if "reasoning_effort" in params:
         args["reasoning"] = {"effort": params["reasoning_effort"]}
     # 未显式关闭推理的模型可能默认开启推理并拒绝采样参数。
@@ -242,13 +256,16 @@ def response_completion(
             raise InferenceError("incomplete")
         return Completion(finish="length", usage=usage)
     finish = "tool_calls" if calls else "stop"
+    text, batch = "".join(texts), tuple(calls)
     replay = None
     if calls or replay_text:
         replay = _ResponseReplay(
             scope,
             [i.model_dump(mode="json", exclude_none=True) for i in response.output],
+            text,
+            batch,
         )
-    return Completion("".join(texts), tuple(calls), finish, usage, replay)
+    return Completion(text, batch, finish, usage, replay)
 
 
 def _in_range(value: object, upper: int) -> bool:

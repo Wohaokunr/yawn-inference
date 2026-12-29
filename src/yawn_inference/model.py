@@ -8,6 +8,7 @@ from dataclasses import KW_ONLY, dataclass, field
 from typing import Any, Literal
 
 from .errors import InferenceError
+from .usage import usage_tokens
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,6 +47,12 @@ class Request:
     current: Callable[[], Awaitable[bool]] | None = field(
         default=None, repr=False, compare=False
     )
+
+    def __post_init__(self) -> None:
+        if self.max_tokens is not None and (
+            type(self.max_tokens) is not int or self.max_tokens <= 0
+        ):
+            raise InferenceError("bad_request")
 
     @property
     def allows_calls(self) -> bool:
@@ -90,7 +97,7 @@ def assistant_payload(
     ]
     if tools:
         data["tool_calls"] = tools
-    if continuation is None:
+    if continuation is None or (not tools and getattr(continuation, "calls", ())):
         return data
     from .openai import assistant_turn
 
@@ -102,6 +109,14 @@ class Invocation:
     id: str
     name: str
     arguments: str = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class ChatReplay:
+    scope: str
+    reasoning_content: str
+    text: str = ""
+    calls: tuple[Invocation, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,6 +137,20 @@ class Completion:
         return "success" if self.calls or self.text.strip() else "empty"
 
     def __post_init__(self) -> None:
+        # Custom transports may return Responses counts or omit a derivable total.
+        if self.usage and (
+            "input_tokens" in self.usage
+            or "output_tokens" in self.usage
+            or "total_tokens" not in self.usage
+        ):
+            counts = usage_tokens({"usage": self.usage})
+            object.__setattr__(self, "usage", {**self.usage, **counts})
+        if self.finish not in {"stop", "tool_calls"}:
+            object.__setattr__(self, "calls", ())
+            object.__setattr__(self, "continuation", None)
+            if self.finish == "content_filter":
+                object.__setattr__(self, "text", "")
+            return
         calls = self.calls
         if (
             (self.finish == "tool_calls" and not calls)
@@ -203,15 +232,16 @@ class StreamCollector:
         success = self._finish in {"stop", "tool_calls"}
         if success and self._calls and max(self._calls) != len(self._calls) - 1:
             raise InferenceError("invalid_tool_calls")
-        return Completion(
-            "".join(self._text) if self._finish != "content_filter" else "",
+        text = "".join(self._text)
+        calls = (
             tuple(self._calls[k].assemble() for k in range(len(self._calls)))
             if success
-            else (),
-            self._finish,
-            dict(self._usage),
-            self._continuation if success else None,
+            else ()
         )
+        state = self._continuation if success else None
+        if isinstance(state, ChatReplay):
+            state = ChatReplay(state.scope, state.reasoning_content, text, calls)
+        return Completion(text, calls, self._finish, dict(self._usage), state)
 
 
 async def collect_stream(

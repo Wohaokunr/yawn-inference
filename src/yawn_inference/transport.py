@@ -319,7 +319,10 @@ class Endpoint:
                 and result.finish in {"stop", "tool_calls"}
             ):
                 result = replace(
-                    result, continuation=ChatReplay(self._scope, reasoning)
+                    result,
+                    continuation=ChatReplay(
+                        self._scope, reasoning, result.text, result.calls
+                    ),
                 )
         if any(not request.allows_call(c.name) for c in result.calls):
             raise InferenceError("invalid_tool_calls")
@@ -362,9 +365,7 @@ def message_result(
     reason = finish or ("tool_calls" if parts else "stop")
     if getattr(message, "refusal", None):
         reason = "content_filter"
-    if reason == "length" and parts:
-        raise InferenceError("invalid_tool_calls")
-    if reason not in {"stop", "tool_calls"}:
+    if reason not in {"stop", "tool_calls", "length"}:
         parts = ()
     calls = []
     try:
@@ -376,7 +377,7 @@ def message_result(
     except AttributeError:
         raise InferenceError("invalid_tool_calls") from None
     return Completion(
-        (getattr(message, "content", None) or "") if reason != "content_filter" else "",
+        getattr(message, "content", None) or "",
         tuple(calls),
         reason,
         usage or {},
@@ -405,7 +406,7 @@ async def response_deltas(
     source = stream.__aiter__()
     reasoning: list[str] = []
     finished = False
-    has_text = False
+    previews: list[str] = []
     refused = False
     while True:
         try:
@@ -416,7 +417,7 @@ async def response_deltas(
             return
         if responses:
             if chunk.type == "response.output_text.delta":
-                has_text |= bool(chunk.delta)
+                previews.append(chunk.delta)
                 yield Delta(text=chunk.delta)
             elif chunk.type in {
                 "response.completed",
@@ -438,6 +439,12 @@ async def response_deltas(
                 value = response_completion(
                     final, usage, scope=scope, replay_text=replay
                 )
+                if value.text:
+                    prefix = "".join(previews)
+                    if not value.text.startswith(prefix):
+                        raise InferenceError("stream_mismatch")
+                    if suffix := value.text[len(prefix) :]:
+                        yield Delta(text=suffix)
                 for index, call in enumerate(value.calls):
                     yield Delta(
                         index=index,
@@ -445,8 +452,6 @@ async def response_deltas(
                         name=call.name,
                         arguments=call.arguments,
                     )
-                if not has_text and value.text:
-                    yield Delta(text=value.text)
                 yield Delta(finish=value.finish, continuation=value.continuation)
                 return
             continue

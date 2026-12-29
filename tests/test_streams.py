@@ -17,6 +17,30 @@ from yawn_inference import (
 
 
 class StreamTests(unittest.IsolatedAsyncioTestCase):
+    async def test_responses_finishes_partial_text_and_rejects_conflicts(self):
+        async def events(final_text):
+            part = SimpleNamespace(type="output_text", text=final_text)
+            message = SimpleNamespace(type="message", content=[part])
+            response = SimpleNamespace(
+                status="completed", incomplete_details=None, output=[message]
+            )
+            yield SimpleNamespace(type="response.output_text.delta", delta="one")
+            yield SimpleNamespace(type="response.completed", response=response)
+
+        seen = AsyncMock()
+        result = await collect_stream(
+            response_deltas(events("one two"), responses=True, idle_timeout=1),
+            on_text=seen,
+        )
+        self.assertEqual(result.text, "one two")
+        self.assertEqual(
+            [call.args[0] for call in seen.await_args_list], ["one", " two"]
+        )
+        with self.assertRaisesRegex(InferenceError, "stream_mismatch"):
+            await collect_stream(
+                response_deltas(events("other"), responses=True, idle_timeout=1)
+            )
+
     async def test_stream_total_deadline_closes_reader_during_idle_wait(self):
         import asyncio
 
