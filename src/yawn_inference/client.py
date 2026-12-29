@@ -168,7 +168,7 @@ class Client:
             spent = charge.get("total_tokens")
             if type(spent) is not int or spent < 0:
                 raise InferenceError("usage_missing", usage=usage) from None
-            if spent >= request.token_budget:
+            if spent + request.input_reserve >= request.token_budget:
                 raise InferenceError("budget", usage=usage) from None
             request = replace(request, token_budget=request.token_budget - spent)
         delay = max(0.2 * 2**attempt, retry_after_seconds(exc) or 0)

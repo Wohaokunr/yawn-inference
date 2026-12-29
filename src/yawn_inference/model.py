@@ -39,6 +39,7 @@ class Request:
     modalities: frozenset[str] = frozenset({"text"})
     _: KW_ONLY
     token_budget: int | None = None
+    input_reserve: int = 0
     tool_choice: str | dict[str, Any] | None = None
     temperature: float | None = None
     reasoning_effort: str | None = None
@@ -59,11 +60,17 @@ class Request:
         ):
             raise InferenceError("bad_request")
 
+        if type(self.input_reserve) is not int or self.input_reserve < 0:
+            raise InferenceError("bad_request")
         if self.token_budget is not None:
-            if type(self.token_budget) is not int or self.token_budget <= 0:
+            if (
+                type(self.token_budget) is not int
+                or self.token_budget <= self.input_reserve
+            ):
                 raise InferenceError("bad_request")
-            if self.max_tokens is None or self.max_tokens > self.token_budget:
-                object.__setattr__(self, "max_tokens", self.token_budget)
+            available = self.token_budget - self.input_reserve
+            if self.max_tokens is None or self.max_tokens > available:
+                object.__setattr__(self, "max_tokens", available)
 
     @property
     def allows_calls(self) -> bool:

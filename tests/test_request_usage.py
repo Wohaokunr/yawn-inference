@@ -205,6 +205,22 @@ class RequestUsageTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(client.usage, {"total_tokens": 6})
                 self.assertEqual(request.max_tokens, 4)
 
+    async def test_same_prompt_must_fit_again_before_retry(self):
+        class Transport:
+            complete = AsyncMock(
+                side_effect=InferenceError("server", usage={"total_tokens": 7})
+            )
+
+        async with Client(
+            {"default": Route("m", "https://example.invalid", "k")},
+            transport=Transport(),
+            retries=1,
+        ) as client:
+            with self.assertRaisesRegex(InferenceError, "budget") as error:
+                await client.complete(Request((), token_budget=10, input_reserve=7))
+            self.assertEqual(error.exception.usage, {"total_tokens": 7})
+            Transport.complete.assert_awaited_once()
+
     async def test_rejected_retry_keeps_prior_charge(self):
         class Transport:
             complete = AsyncMock(
