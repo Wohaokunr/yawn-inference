@@ -94,6 +94,10 @@ def configure_generation(
     if not responses and fmt and fmt["type"] not in {"text", "json_object"}:
         raise InferenceError("unsupported_format")
     for index, message in enumerate(params["messages"]):
+        if not params.get("tools") and "reasoning_content" in message:
+            message = dict(message)
+            del message["reasoning_content"]
+            params["messages"][index] = message
         content = message.get("content")
         if not isinstance(content, list):
             continue
@@ -101,7 +105,7 @@ def configure_generation(
         for part in content:
             kind = part.get("type")
             if kind == "input_audio" or (
-                kind == "image_url" and not capabilities.image_input
+                kind in {"image_url", "input_image"} and not capabilities.image_input
             ):
                 raise InferenceError("unsupported_modality")
             if kind == "file":
@@ -135,6 +139,10 @@ def file_purpose(filename: str, mode: ParseMode) -> str:
     if suffix in _DOCUMENTS:
         return mode
     raise DeepSeekError("unsupported_file", 400)
+
+
+def image_reference(file_id: str, *, responses: bool) -> dict[str, str]:
+    return {"type": "input_image" if responses else "file", "file_id": file_id}
 
 
 async def upload_image(

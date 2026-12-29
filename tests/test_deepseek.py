@@ -125,6 +125,55 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(InferenceError, "bad_request"):
             encode(Request(TEXT, max_tokens=393217))
 
+    def test_native_responses_replays_only_plain_tool_reasoning(self):
+        from yawn_inference.deepseek import image_reference
+        from yawn_inference.openai import response_args
+
+        self.assertEqual(
+            image_reference("file-1", responses=True)["type"], "input_image"
+        )
+        history = [
+            {"role": "assistant", "content": "ok", "reasoning_content": "hidden"}
+        ]
+        self.assertNotIn("hidden", str(encode(Request(tuple(history)))))
+        self.assertIn(
+            "hidden", str(encode(Request(tuple(history)), url="https://other"))
+        )
+        # Exercise the actual output-item parser with SDK objects.
+        from openai.types.responses import Response
+
+        from yawn_inference.openai import response_completion
+
+        content = [{"type": "reasoning_text", "text": "plain"}]
+        raw = Response.model_validate(
+            {
+                "id": "resp",
+                "created_at": 1,
+                "model": MODEL,
+                "status": "completed",
+                "object": "response",
+                "output": [
+                    {"type": "reasoning", "id": "r", "summary": [], "content": content},
+                    {
+                        "type": "function_call",
+                        "call_id": "1",
+                        "name": "read",
+                        "arguments": "{}",
+                    },
+                ],
+                "parallel_tool_calls": True,
+                "tool_choice": "auto",
+                "tools": [],
+            }
+        )
+        message = response_completion(raw).choices[0].message
+        turn = assistant_turn(message, {"role": "assistant", "content": ""})
+        params = {"model": MODEL, "messages": [turn], "tools": [READ]}
+        items = response_args("t", params, native=True)["input"]
+        self.assertEqual(items[0], {"type": "reasoning", "content": content})
+        params.pop("tools")
+        self.assertEqual(response_args("t", params, native=True)["input"], items[1:])
+
     async def test_sdk_files_and_inline_images(self):
         from yawn_inference.deepseek import delete_image, upload_image
 

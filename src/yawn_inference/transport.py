@@ -211,6 +211,8 @@ class Endpoint:
                 replay=self._native and bool(request.tools),
             ):
                 self.usage.update(part.usage)
+                if part.index is not None and request.tool_choice == "none":
+                    raise InferenceError("invalid_tool_calls")
                 if part.text:
                     if self.first_text_seconds is None and part.text.strip():
                         self.first_text_seconds = time.monotonic() - started
@@ -250,6 +252,8 @@ class Endpoint:
         ):
             raise InferenceError("invalid_tool_calls")
         result = message_result(choice.message, choice.finish_reason, self.usage)
+        if result.calls and request.tool_choice == "none":
+            raise InferenceError("invalid_tool_calls")
         if self._native:
             _check_finish(result.finish)
             if result.finish == "stop" and not result.calls and _json_mode(request):

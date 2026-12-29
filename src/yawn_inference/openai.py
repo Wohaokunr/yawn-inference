@@ -157,8 +157,18 @@ def response_args(
     }
     if not native:
         args["store"] = False
-    elif params.get("extra_body"):
-        args["extra_body"] = params["extra_body"]
+    else:
+        if params.get("extra_body"):
+            args["extra_body"] = params["extra_body"]
+        # Native Responses accepts plaintext reasoning content on tool turns only.
+        args["input"] = [
+            {"type": "reasoning", "content": item["content"]}
+            if item.get("type") == "reasoning"
+            else item
+            for item in args["input"]
+            if item.get("type") != "reasoning"
+            or (params.get("tools") and item.get("content"))
+        ]
     if "max_tokens" in params:
         args["max_output_tokens"] = (
             params["max_tokens"] if native else max(16, params["max_tokens"])

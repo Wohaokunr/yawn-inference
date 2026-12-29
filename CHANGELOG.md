@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.6 — local candidate
+
+Use image references for Responses, constrain reasoning replay to supported fields and reject calls when tools are disabled.
+
 ## 0.1.5 — local candidate
 
 Check request access on each dispatch, including retries and streaming fallback. Disable implicit retries for guarded borrowed SDK clients.
