@@ -16,6 +16,49 @@ from yawn_inference import (
 
 
 class Tests(unittest.IsolatedAsyncioTestCase):
+    async def test_decision_keeps_usage_and_disables_unchecked_retries(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, Mock
+
+        response = SimpleNamespace(
+            answers=[SimpleNamespace(name="ok", type="refusal")],
+            usage={"input_tokens": 8, "output_tokens": 0},
+        )
+        create = AsyncMock(return_value=response)
+        single = SimpleNamespace(decisions=SimpleNamespace(create=create))
+        client = SimpleNamespace(max_retries=2, with_options=Mock(return_value=single))
+        questions = [{"name": "ok", "type": "predicate", "instructions": "OK?"}]
+        for explicit in (False, True):
+            endpoint = Endpoint(client, "m", 1, disable_retries=explicit)
+            guard = None if explicit else AsyncMock(return_value=True)
+            request = Request(({"role": "user", "content": "ok"},), current=guard)
+            self.assertIsNone(await endpoint.decide(request, questions))
+            client.with_options.assert_called_with(max_retries=0)
+            self.assertEqual(client.max_retries, 2)
+            self.assertEqual(endpoint.usage["total_tokens"], 8)
+            params, observed = endpoint.observation()
+            self.assertEqual(observed.answers, response.answers)
+            self.assertEqual(params, create.await_args.kwargs)
+            self.assertNotIn("current", params)
+
+    async def test_access_deadline_stays_in_callers_task(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        caller = asyncio.current_task()
+        send = AsyncMock()
+
+        async def slow_check():
+            self.assertIs(asyncio.current_task(), caller)
+            await asyncio.sleep(1)
+            self.fail("check outlived the deadline")
+
+        client = SimpleNamespace(decisions=SimpleNamespace(create=send))
+        endpoint = Endpoint(client, "m", 0.02, current=slow_check)
+        with self.assertRaises(asyncio.TimeoutError):
+            await endpoint.decide(Request(()), [{"type": "predicate", "name": "ok"}])
+        send.assert_not_called()
+
     def test_reject_ambiguous_calls_in_complete_responses(self):
         from types import SimpleNamespace
 

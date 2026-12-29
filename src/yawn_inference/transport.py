@@ -86,6 +86,7 @@ class Endpoint:
     without_choice: bool = False
     base_url: str = ""
     provider: str = ""
+    disable_retries: bool = field(default=False, kw_only=True)
     capabilities: ModelCapabilities = field(init=False)
     _scope: str = field(init=False)
     params: dict[str, Any] = field(default_factory=dict, init=False)
@@ -113,7 +114,7 @@ class Endpoint:
     def observation(self) -> tuple[dict[str, Any], Any]:
         """Expose public turns and usage, never replay state or reasoning text."""
         params = dict(self.params)
-        key = "input" if self.responses else "messages"
+        key = "input" if "input" in params else "messages"
         if key in params:
             params[key] = [
                 {
@@ -125,6 +126,12 @@ class Endpoint:
                 if item.get("type") != "reasoning"
             ]
         raw = self.response
+        if "questions" in params and raw is not None:
+            return params, SimpleNamespace(
+                model=self.model,
+                usage=getattr(raw, "usage", None),
+                answers=getattr(raw, "answers", None) or [],
+            )
         if not getattr(raw, "choices", None):
             return params, None
         choice = raw.choices[0]
@@ -141,19 +148,56 @@ class Endpoint:
             ],
         )
 
-    async def _send(self, request: Request, route: str, *, stream: bool) -> Any:
-        from .openai import tool_choice_unsupported, without_tool_choice
-
+    def _start(self, request: Request) -> tuple[Any, float]:
         deadline = time.monotonic() + self.timeout
         self.response = None
         self.usage = {}
         self.params = {}
+        self.first_text_seconds = None
         client = self.client
-        if (self.current is not None or request.current is not None) and getattr(
-            client, "max_retries", 0
-        ):
+        guarded = self.current is not None or request.current is not None
+        if (guarded or self.disable_retries) and getattr(client, "max_retries", 0):
             # Hidden SDK retries cannot recheck access. Leave the shared client intact.
             client = client.with_options(max_retries=0)
+        return client, deadline
+
+    async def _authorize(self, request: Request, deadline: float) -> float:
+        """Check access in the caller's task and charge it to the same deadline."""
+        if self.current is not None or request.current is not None:
+            from anyio import move_on_after
+
+            with move_on_after(deadline - time.monotonic()) as scope:
+                await request.check_access(self.current)
+            if scope.cancel_called:
+                raise asyncio.TimeoutError
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise asyncio.TimeoutError
+        return remaining
+
+    async def decide(
+        self,
+        request: Request,
+        questions: list[dict[str, Any]],
+        *,
+        route: str = "decision",
+    ) -> dict[str, float | bool | str] | None:
+        """Return a complete batch of named answers or None, retaining billed usage."""
+        from .openai import decision_params, decision_values
+
+        client, deadline = self._start(request)
+        self.params = decision_params(route, self.model, request.messages, questions)
+        remaining = await self._authorize(request, deadline)
+        self.response = await asyncio.wait_for(
+            client.decisions.create(**self.params), remaining
+        )
+        self.usage = usage_tokens(self.response)
+        return decision_values(getattr(self.response, "answers", None) or [], questions)
+
+    async def _send(self, request: Request, route: str, *, stream: bool) -> Any:
+        from .openai import tool_choice_unsupported, without_tool_choice
+
+        client, deadline = self._start(request)
         while True:
             choice = request.tool_choice if request.tools else None
             if choice is not None and self.without_choice:
@@ -172,15 +216,13 @@ class Endpoint:
                 capabilities=self.capabilities,
                 scope=self._scope,
             )
-            if self.current is not None and await self.current() is not True:
-                raise InferenceError("revoked")
-            await request.check_access()
+            remaining = await self._authorize(request, deadline)
             try:
                 return await request_completion(
                     client,
                     self.params,
                     responses=self.responses,
-                    timeout=deadline - time.monotonic(),
+                    timeout=remaining,
                 )
             except Exception as exc:
                 if self._native:
@@ -198,7 +240,6 @@ class Endpoint:
     ) -> AsyncGenerator[Delta, None]:
         """The timeout bounds stream acquisition and each idle interval."""
         started = time.monotonic()
-        self.first_text_seconds = None
         structured = self._native and _json_mode(request)
         fragments: list[str] = []
         stream = await self._send(request, route, stream=True)

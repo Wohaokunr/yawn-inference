@@ -46,10 +46,13 @@ class Request:
         default=None, repr=False, compare=False
     )
 
-    async def check_access(self) -> None:
+    async def check_access(
+        self, endpoint: Callable[[], Awaitable[bool]] | None = None
+    ) -> None:
         """Recheck a revocable request immediately before each transport attempt."""
-        if self.current is not None and await self.current() is not True:
-            raise InferenceError("revoked")
+        for current in (endpoint, self.current):
+            if current is not None and await current() is not True:
+                raise InferenceError("revoked")
 
 
 @dataclass(frozen=True, slots=True)

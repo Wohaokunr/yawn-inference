@@ -355,30 +355,16 @@ def decision_params(
     return params
 
 
-async def request_decision(
-    client: Any, params: dict[str, Any], timeout: float
-) -> tuple[Any, dict[str, float | bool | str] | None]:
-    response = await asyncio.wait_for(client.decisions.create(**params), timeout)
-    return response, decision_values(response.answers, params["questions"])
-
-
 async def probe(client: Any, api: str, model: str, timeout: float) -> bool:
     """Exercise the configured protocol with a minimal, non-persistent request."""
     if api == "decisions":
-        _, values = await request_decision(
-            client,
-            {
-                "model": model,
-                "input": "OK",
-                "questions": [
-                    {
-                        "type": "predicate",
-                        "name": "ok",
-                        "instructions": "Is the input OK?",
-                    }
-                ],
-            },
-            timeout,
+        from .model import Request
+        from .transport import Endpoint
+
+        values = await Endpoint(client, model, timeout).decide(
+            Request(({"role": "user", "content": "OK"},)),
+            [{"type": "predicate", "name": "ok", "instructions": "Is the input OK?"}],
+            route="probe",
         )
         return values is not None
     from .capabilities import model_capabilities
