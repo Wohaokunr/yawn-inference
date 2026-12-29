@@ -249,9 +249,9 @@ class StreamTests(unittest.IsolatedAsyncioTestCase):
             ) as request,
             patch("yawn_inference.client.asyncio.sleep", new_callable=AsyncMock),
         ):
-            self.assertEqual(
-                "".join([part.text async for part in client.stream(Request(()))]), "ok"
-            )
+            result = await collect_stream(client.stream(Request(())))
+            self.assertEqual(result.text, "ok")
+            self.assertEqual(result.usage, {})  # The first attempt was unmetered.
             self.assertEqual(client.usage["total_tokens"], 5)
             self.assertTrue(
                 request.call_args.args[1]["stream_options"]["include_usage"]

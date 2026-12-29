@@ -302,6 +302,7 @@ class Endpoint:
                     yield Delta(text=text)
                 yield terminal
         except InferenceError as exc:
+            self.usage.update(exc.usage)
             raise InferenceError(exc.kind, usage=self.usage) from None
         finally:
             with CancelScope(shield=True):

@@ -173,11 +173,20 @@ class Client:
             raise InferenceError("unsupported_stream")
         deadline = time.monotonic() + self._timeout
         published = False
+        prior: dict[str, int] | None = None
         usage: dict[str, int] = {}
+
+        def record(snapshot: dict[str, int]) -> None:
+            # A chunk or terminal error can repeat this attempt's latest charge.
+            for key, value in snapshot.items():
+                self.usage[key] += value - usage.get(key, 0)
+                usage[key] = value
+
         for attempt in range(self._retries + 1):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise InferenceError("timeout")
+                raise InferenceError("timeout", usage=prior)
+            usage.clear()
             try:
                 endpoint = self._endpoint(route, target, remaining)
                 async with aclosing(endpoint.stream(request)) as reader:
@@ -187,14 +196,17 @@ class Client:
                                 part = await anext(reader)
                         except StopAsyncIteration:
                             return
-                        # Each chunk reports a snapshot, not an incremental charge.
-                        for key, value in part.usage.items():
-                            self.usage[key] += value - usage.get(key, 0)
-                            usage[key] = value
+                        if part.usage:
+                            record(part.usage)
+                            if prior is not None:
+                                part = replace(part, usage=combine_usage(prior, usage))
                         published = True
                         yield part
             except Exception as exc:  # noqa: BLE001 - normalize vendor and custom transport errors
+                if isinstance(exc, InferenceError):
+                    record(exc.usage)
+                prior = combine_usage(prior, usage)
                 # Even a usage-only chunk is observable. Never replay a partial stream.
                 await self._retry(
-                    exc, attempt, deadline, usage=usage, published=published
+                    exc, attempt, deadline, usage=prior, published=published
                 )
