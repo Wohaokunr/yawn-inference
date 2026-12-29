@@ -24,6 +24,8 @@ For a shared `Client`, use `await asyncio.wait_for(client.complete(request), rem
 
 `Request.max_tokens` is a positive, per-response output cap. A provider may reject a low cap. The library never raises it to a provider minimum.
 
+Since 0.1.11 an optional synchronous `Request(on_attempt=...)` observer runs after the final access check, immediately before each custom transport or SDK call. A callback must return without raising. Include explicit retries and choice fallback in your count. A transport attempt does not establish remote receipt. Internal retries below the SDK boundary require separate telemetry.
+
 Read `Completion.usage` on success and `InferenceError.usage` on classified failure. Both refer to one request. Since 0.1.10, `Client.complete` sums only counters available for every attempt. A missing `total_tokens` means the total is unknown, including after a successful retry. For streams, the usage snapshot may arrive after the finish reason. Consume through the end with `collect_stream`. A usage event prevents automatic replay even if the final output is rejected. Interruption can leave usage unreported.
 
 `Client.usage` accumulates all reported charges, including partial counts from failed requests. Do not add these counters to per-request usage or use their differences for concurrent requests.

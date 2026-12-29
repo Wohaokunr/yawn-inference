@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.11 — local candidate
+
+Expose Request.on_attempt at the authorized custom transport and SDK entry points, including explicit retries and tool choice fallbacks. Keep usage counters independent of attempt counts.
+
 ## 0.1.10 — local candidate
 
 - Read trailing usage before rejecting a DeepSeek stream for interrupted generation or invalid structured output. Once a usage event has been published, the client will not restart the stream.
