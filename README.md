@@ -28,6 +28,8 @@ Read `Completion.usage` on success and `InferenceError.usage` on classified fail
 
 `Client.usage` accumulates all reported charges, including partial counts from failed requests. Do not add these counters to per-request usage or use their differences for concurrent requests.
 
+When the application owns retries or a media fallback, initialize `totals = None` and update `totals = combine_usage(totals, counts)` once per attempt. Use normalized counts from the completion, classified error or `usage_tokens(response)`. Pass `{}` for an unreported attempt. Stream chunks are snapshots of one attempt and must not be added together.
+
 Treat streamed text as provisional until collection finishes. Responses can supply a missing suffix on completion. A conflicting final text fails with `stream_mismatch`. A forced function choice rejects calls to other functions even after fallback. The application must still validate tool arguments and authorize dispatch. Changing assistant text or the associated calls invalidates private replay data.
 
 Use one `Endpoint(sdk_client, model, timeout, responses=False)` per exchange. It borrows the connection and exposes the encoded parameters, response and usage for local observers. Treat all three as private. `complete(request)` and `stream(request)` share the same request options as Client. For streams the endpoint timeout applies to acquisition and each idle interval. Client additionally enforces a total deadline.

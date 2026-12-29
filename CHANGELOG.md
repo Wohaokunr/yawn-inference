@@ -4,6 +4,7 @@
 
 - Read trailing usage before rejecting a DeepSeek stream for interrupted generation or invalid structured output. Once a usage event has been published, the client will not restart the stream.
 - Expose request-scoped counts on `InferenceError.usage`. Non-streaming retries return only counts known across all attempts, including when the final attempt fails. Client counters retain all reported charges.
+- Use `combine_usage` to apply the same accounting to application-managed retries and fallbacks.
 
 ## 0.1.9 — local candidate
 

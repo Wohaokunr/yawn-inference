@@ -10,10 +10,21 @@ from yawn_inference import (
     Request,
     Route,
     collect_stream,
+    combine_usage,
 )
 
 
 class RequestUsageTests(unittest.IsolatedAsyncioTestCase):
+    def test_fallback_tally_preserves_zero_and_cannot_restore_unknown_counters(self):
+        first = {"total_tokens": 4, "prompt_tokens": 3}
+        usage = combine_usage(None, first)
+        first.clear()
+        self.assertEqual(usage, {"total_tokens": 4, "prompt_tokens": 3})
+        usage = combine_usage(usage, {"prompt_tokens": 0})
+        self.assertEqual(usage, {"prompt_tokens": 3})
+        self.assertEqual(combine_usage(usage, {"total_tokens": 6}), {})
+        self.assertEqual(combine_usage({}, {"total_tokens": 2}), {})
+
     async def test_retry_success_cannot_turn_unreported_usage_into_zero(self):
         class Transport:
             complete = AsyncMock(

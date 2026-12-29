@@ -14,6 +14,7 @@ from .clients import ClientPool
 from .errors import InferenceError, classify_llm_error
 from .retry import TRANSIENT_ERRORS, retry_after_seconds
 from .transport import Endpoint
+from .usage import combine_usage
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Mapping
@@ -27,13 +28,6 @@ class Transport(Protocol):
     async def complete(
         self, route: Route, request: Request, timeout: float
     ) -> Completion: ...
-
-
-def _combined(prior: dict[str, int] | None, current: dict[str, int]) -> dict[str, int]:
-    """Only a counter reported on every attempt has a known total."""
-    if prior is None:
-        return current
-    return {key: prior[key] + current[key] for key in prior.keys() & current.keys()}
 
 
 class Client:
@@ -143,10 +137,10 @@ class Client:
                     reply = await self._request(route, target, request, remaining)
                 if prior is None:
                     return reply
-                return replace(reply, usage=_combined(prior, reply.usage))
+                return replace(reply, usage=combine_usage(prior, reply.usage))
             except Exception as exc:  # noqa: BLE001 - normalize vendor and custom transport errors
                 counts = exc.usage if isinstance(exc, InferenceError) else {}
-                prior = _combined(prior, counts)
+                prior = combine_usage(prior, counts)
                 await self._retry(exc, attempt, deadline, usage=prior)
         raise InferenceError("unavailable")
 

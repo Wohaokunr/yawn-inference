@@ -22,7 +22,7 @@ from .transport import (
     request_params,
     response_deltas,
 )
-from .usage import usage_tokens
+from .usage import combine_usage, usage_tokens
 
 __all__ = [
     "Client",
@@ -42,6 +42,7 @@ __all__ = [
     "assistant_payload",
     "classify_llm_error",
     "collect_stream",
+    "combine_usage",
     "message_result",
     "model_capabilities",
     "new_client",

@@ -3,6 +3,15 @@
 from __future__ import annotations
 
 
+def combine_usage(
+    prior: dict[str, int] | None, current: dict[str, int]
+) -> dict[str, int]:
+    """Sum normalized counters known across attempts. None starts a new tally."""
+    if prior is None:
+        return current.copy()
+    return {key: count + current[key] for key, count in prior.items() if key in current}
+
+
 def _usage_value(value: object, name: str, alternate: str = "") -> object:
     item = value.get(name) if isinstance(value, dict) else getattr(value, name, None)
     if item is None and alternate:
