@@ -7,6 +7,7 @@ import hashlib
 import json
 import time
 from dataclasses import dataclass, field, replace
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 from .capabilities import ModelCapabilities, model_capabilities
@@ -93,7 +94,7 @@ class Endpoint:
     first_text_seconds: float | None = field(default=None, init=False)
 
     def __post_init__(self) -> None:
-        url = self.base_url or str(getattr(self.client, "base_url", ""))
+        url = str(getattr(self.client, "base_url", "") or self.base_url)
         self.capabilities = model_capabilities(url, self.model)
         # A continuation must not follow a model, protocol, tenant or key change.
         identity = (
@@ -108,6 +109,37 @@ class Endpoint:
     @property
     def _native(self) -> bool:
         return self.capabilities.protocol == "deepseek"
+
+    def observation(self) -> tuple[dict[str, Any], Any]:
+        """Expose public turns and usage, never replay state or reasoning text."""
+        params = dict(self.params)
+        key = "input" if self.responses else "messages"
+        if key in params:
+            params[key] = [
+                {
+                    k: v
+                    for k, v in item.items()
+                    if k not in {"reasoning", "reasoning_content"}
+                }
+                for item in params[key]
+                if item.get("type") != "reasoning"
+            ]
+        raw = self.response
+        if not getattr(raw, "choices", None):
+            return params, None
+        choice = raw.choices[0]
+        message = SimpleNamespace(
+            content=getattr(choice.message, "content", None),
+            tool_calls=getattr(choice.message, "tool_calls", None),
+        )
+        return params, SimpleNamespace(
+            id=getattr(raw, "id", None),
+            model=self.model,
+            usage=getattr(raw, "usage", None),
+            choices=[
+                SimpleNamespace(message=message, finish_reason=choice.finish_reason)
+            ],
+        )
 
     async def _send(self, request: Request, route: str, *, stream: bool) -> Any:
         from .openai import tool_choice_unsupported, without_tool_choice

@@ -106,11 +106,16 @@ def configure_generation(
                 raise InferenceError("unsupported_modality")
             if kind == "file":
                 data = part.get("file", part)
-                if not capabilities.file_input or (
-                    responses and not data.get("file_id")
-                ):
+                if not capabilities.file_input:
                     raise InferenceError("unsupported_modality")
-                if not responses and "file" in part:
+                if responses and not data.get("file_id"):
+                    inline = data.get("file_data")
+                    if not isinstance(inline, str) or not inline.startswith(
+                        "data:image/"
+                    ):
+                        raise InferenceError("unsupported_modality")
+                    part = {"type": "image_url", "image_url": {"url": inline}}
+                elif not responses and "file" in part:
                     part = {"type": "file", **data}
             parts.append(part)
         params["messages"][index] = {**message, "content": parts}
@@ -130,6 +135,30 @@ def file_purpose(filename: str, mode: ParseMode) -> str:
     if suffix in _DOCUMENTS:
         return mode
     raise DeepSeekError("unsupported_file", 400)
+
+
+async def upload_image(
+    client: Any, file: Path | tuple[str, bytes, str], lifetime: int
+) -> Any:
+    """Use a borrowed SDK client for authorized, reusable images only."""
+    ttl = min(max(int(lifetime), 3600), 2_592_000)
+    if getattr(client, "max_retries", 0):
+        client = client.with_options(max_retries=0)
+    with anyio.fail_after(35):
+        created = await client.files.create(
+            file=file,
+            purpose="user_data",
+            expires_after={"anchor": "created_at", "seconds": ttl},
+        )
+    if not getattr(created, "id", None):
+        raise DeepSeekError("invalid_file_id")
+    return created
+
+
+async def delete_image(client: Any, file_id: str) -> bool:
+    with anyio.fail_after(5):
+        result = await client.files.delete(file_id)
+    return getattr(result, "deleted", None) is not False
 
 
 def safe_url(value: Any) -> bool:

@@ -125,6 +125,33 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(InferenceError, "bad_request"):
             encode(Request(TEXT, max_tokens=393217))
 
+    async def test_sdk_files_and_inline_images(self):
+        from yawn_inference.deepseek import delete_image, upload_image
+
+        def respond(request):
+            if request.method == "DELETE":
+                self.assertEqual(request.url.path, "/v1/files/file-1")
+                return httpx2.Response(200, json={"id": "file-1", "deleted": True})
+            data = request.content
+            self.assertLess(data.index(b'name="purpose"'), data.index(b'name="file"'))
+            self.assertIn(b"user_data", data)
+            self.assertIn(b"expires_after[seconds]", data)
+            self.assertIn(b"3600", data)
+            return httpx2.Response(200, json={"id": "file-1", "created_at": 1})
+
+        async with AsyncOpenAI(
+            api_key="test",
+            base_url=URL,
+            http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(respond)),
+        ) as client:
+            result = await upload_image(client, ("a.png", b"sample", "image/png"), 1)
+            self.assertTrue(await delete_image(client, result.id))
+        data = "data:image/png;base64,WA=="
+        inline = {"type": "file", "file_data": data, "filename": "a.png"}
+        request = Request(({"role": "user", "content": [inline]},))
+        part = encode(request, responses=True)["input"][0]["content"][0]
+        self.assertEqual((part["type"], part["image_url"]), ("input_image", data))
+
     async def test_sdk_tool_history_is_bound_and_private(self):
         sent = []
 
