@@ -50,6 +50,7 @@ class ClientPool:
 
     def __init__(self) -> None:
         self._pool: dict[tuple[str, str, str, str, bool], AsyncOpenAI] = {}
+        self.unsupported_choices: set[str] = set()
 
     def get(
         self,
@@ -76,6 +77,7 @@ class ClientPool:
         """关闭时先摘下本批连接，避免清掉等待期间创建的新连接。"""
         active = tuple(self._pool.values())
         self._pool.clear()
+        self.unsupported_choices.clear()
         results = await asyncio.gather(
             *(client.close() for client in active), return_exceptions=True
         )

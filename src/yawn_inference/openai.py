@@ -8,8 +8,10 @@ import json
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from openai.types.chat import ChatCompletion, ChatCompletionMessage
+from openai.types.chat import ChatCompletionMessage
 from pydantic import PrivateAttr
+
+from .model import Completion, Invocation, assistant_payload
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -23,9 +25,14 @@ class ChatReplay:
     reasoning_content: str
 
 
+@dataclass(frozen=True, slots=True, repr=False)
+class _ResponseReplay:
+    scope: str
+    output: list[dict[str, Any]]
+
+
 class _ResponseMessage(ChatCompletionMessage):
-    _scope: str = PrivateAttr(default="")
-    _output: list[dict[str, Any]] = PrivateAttr(default_factory=list)
+    _replay: _ResponseReplay | None = PrivateAttr(default=None)
 
 
 class _AssistantTurn(dict[str, Any]):
@@ -43,10 +50,12 @@ def assistant_turn(
         turn = _AssistantTurn(payload)
         turn.reasoning = message
         return turn
-    if isinstance(message, _ResponseMessage) and message._output:
+    if isinstance(message, _ResponseMessage):
+        message = message._replay
+    if isinstance(message, _ResponseReplay):
         turn = _AssistantTurn(payload)
-        turn.output = message._output
-        turn.scope = message._scope
+        turn.output = message.output
+        turn.scope = message.scope
         return turn
     if include_reasoning and isinstance(
         reasoning := getattr(message, "reasoning_content", None), str
@@ -204,8 +213,12 @@ def response_args(
 
 
 def response_completion(
-    response: Response, *, scope: str = "", replay_text: bool = False
-) -> ChatCompletion:
+    response: Response,
+    usage: dict[str, int],
+    *,
+    scope: str = "",
+    replay_text: bool = False,
+) -> Completion:
     """一次性转换输出。截断、拒答和失败都不能执行半截的工具调用。"""
 
     calls = []
@@ -216,13 +229,7 @@ def response_completion(
         if getattr(item, "status", None) in {"in_progress", "incomplete"}:
             partial = True
         if item.type == "function_call":
-            calls.append(
-                {
-                    "type": "function",
-                    "id": item.call_id,
-                    "function": {"name": item.name, "arguments": item.arguments},
-                }
-            )
+            calls.append(Invocation(item.call_id, item.name, item.arguments))
         elif item.type == "message":
             for part in item.content:
                 if part.type == "output_text":
@@ -236,41 +243,25 @@ def response_completion(
         finish = "length" if truncated else "content_filter"
         calls.clear()
         texts.clear()
-    message = _ResponseMessage.model_validate(
-        {
-            "role": "assistant",
-            "content": "".join(texts) or None,
-            "tool_calls": calls or None,
-        }
-    )
+    replay = None
     if calls or (replay_text and finish == "stop"):
-        message._scope = scope
-        message._output = [
-            i.model_dump(mode="json", exclude_none=True) for i in response.output
-        ]
-    usage = response.usage
-    return ChatCompletion.model_validate(
-        {
-            "id": response.id,
-            "model": response.model,
-            "object": "chat.completion",
-            "created": int(response.created_at),
-            "choices": [{"index": 0, "message": message, "finish_reason": finish}],
-            "usage": {
-                "prompt_tokens": usage.input_tokens,
-                "completion_tokens": usage.output_tokens,
-                "total_tokens": usage.total_tokens,
-                "prompt_tokens_details": usage.input_tokens_details.model_dump()
-                if usage.input_tokens_details
-                else None,
-                "completion_tokens_details": usage.output_tokens_details.model_dump()
-                if usage.output_tokens_details
-                else None,
-            }
-            if usage
-            else None,
-        }
+        replay = _ResponseReplay(
+            scope,
+            [i.model_dump(mode="json", exclude_none=True) for i in response.output],
+        )
+    return Completion("".join(texts), tuple(calls), finish, usage, replay)
+
+
+def response_message(value: Completion) -> ChatCompletionMessage:
+    """Build an SDK message only for callers that explicitly consume Chat messages."""
+    message = _ResponseMessage.model_validate(
+        assistant_payload(
+            value.text, ((c.id, c.name, c.arguments) for c in value.calls)
+        )
     )
+    if isinstance(value.continuation, _ResponseReplay):
+        message._replay = value.continuation
+    return message
 
 
 def _in_range(value: object, upper: int) -> bool:

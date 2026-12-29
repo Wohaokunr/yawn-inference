@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable
+from contextlib import aclosing
 from dataclasses import KW_ONLY, dataclass, field
 from typing import Any, Literal
 
@@ -46,6 +47,10 @@ class Request:
         default=None, repr=False, compare=False
     )
 
+    @property
+    def allows_calls(self) -> bool:
+        return bool(self.tools) and self.tool_choice != "none"
+
     async def check_access(
         self, endpoint: Callable[[], Awaitable[bool]] | None = None
     ) -> None:
@@ -53,6 +58,32 @@ class Request:
         for current in (endpoint, self.current):
             if current is not None and await current() is not True:
                 raise InferenceError("revoked")
+
+
+def assistant_payload(
+    text: str,
+    calls: Iterable[tuple[str, str, str]],
+    *,
+    continuation: object = None,
+    include_reasoning: bool = False,
+) -> dict[str, Any]:
+    """Encode (id, name, arguments) once for replay or Chat SDK consumers."""
+    data: dict[str, Any] = {"role": "assistant", "content": text or None}
+    tools = [
+        {
+            "id": identity,
+            "type": "function",
+            "function": {"name": name, "arguments": args},
+        }
+        for identity, name, args in calls
+    ]
+    if tools:
+        data["tool_calls"] = tools
+    if continuation is None:
+        return data
+    from .openai import assistant_turn
+
+    return assistant_turn(continuation, data, include_reasoning=include_reasoning)
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,11 +101,27 @@ class Completion:
     usage: dict[str, int] = field(default_factory=dict)
     continuation: object = field(default=None, repr=False, compare=False)
 
+    @property
+    def outcome(self) -> str:
+        """Classify a completed exchange without treating partial text as a final answer."""
+        if self.finish == "content_filter":
+            return "refused"
+        if self.finish not in {"stop", "tool_calls"}:
+            return "length" if self.finish == "length" else "incomplete"
+        return "success" if self.calls or self.text.strip() else "empty"
+
     def __post_init__(self) -> None:
         calls = self.calls
         if (
             (self.finish == "tool_calls" and not calls)
-            or any(not call.id or not call.name for call in calls)
+            or any(
+                not isinstance(call.id, str)
+                or not call.id
+                or not isinstance(call.name, str)
+                or not call.name
+                or not isinstance(call.arguments, str)
+                for call in calls
+            )
             or len({call.id for call in calls}) != len(calls)
         ):
             raise InferenceError("invalid_tool_calls")
@@ -154,3 +201,18 @@ class StreamCollector:
             dict(self._usage),
             self._continuation if success else None,
         )
+
+
+async def collect_stream(
+    stream: AsyncGenerator[Delta, None],
+    *,
+    on_text: Callable[[str], Awaitable[None]] | None = None,
+) -> Completion:
+    """Deliver previews, close the reader on cancellation and commit only a complete stream."""
+    collector = StreamCollector()
+    async with aclosing(stream):
+        async for part in stream:
+            collector.feed(part)
+            if on_text is not None and part.text:
+                await on_text(part.text)
+    return collector.result()

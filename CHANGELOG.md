@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.7 — local candidate
+
+Run decisions, completions and streaming through the same guarded endpoint. Decode Responses directly to Completion. Reject disabled or malformed calls, account for usage before stream rejection and scope tool-choice fallback to a connection, model and protocol.
+
 ## 0.1.6 — local candidate
 
 Use image references for Responses, constrain reasoning replay to supported fields and reject calls when tools are disabled.

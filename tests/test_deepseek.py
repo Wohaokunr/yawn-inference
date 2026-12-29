@@ -166,7 +166,7 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
                 "tools": [],
             }
         )
-        message = response_completion(raw).choices[0].message
+        message = response_completion(raw, {}).continuation
         turn = assistant_turn(message, {"role": "assistant", "content": ""})
         params = {"model": MODEL, "messages": [turn], "tools": [READ]}
         items = response_args("t", params, native=True)["input"]

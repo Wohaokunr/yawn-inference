@@ -79,20 +79,24 @@ class Client:
             name, route.base_url, route.key, proxy=route.proxy, retry=False
         )
 
-    async def _request(
-        self, name: str, route: Route, request: Request, timeout: float
-    ) -> Completion:
-        if self._transport is not None:
-            await request.check_access()
-            return await self._transport.complete(route, request, timeout)
-        endpoint = Endpoint(
+    def _endpoint(self, name: str, route: Route, timeout: float) -> Endpoint:
+        return Endpoint(
             self._client(name, route),
             route.model,
             timeout,
             responses=route.api == "responses",
             base_url=route.base_url,
             provider=name,
+            pool=self._pool,
         )
+
+    async def _request(
+        self, name: str, route: Route, request: Request, timeout: float
+    ) -> Completion:
+        if self._transport is not None:
+            await request.check_access()
+            return await self._transport.complete(route, request, timeout)
+        endpoint = self._endpoint(name, route, timeout)
         try:
             return await endpoint.complete(request)
         except Exception:
@@ -143,14 +147,7 @@ class Client:
             if remaining <= 0:
                 raise InferenceError("timeout")
             try:
-                endpoint = Endpoint(
-                    self._client(route, target),
-                    target.model,
-                    remaining,
-                    responses=target.api == "responses",
-                    base_url=target.base_url,
-                    provider=route,
-                )
+                endpoint = self._endpoint(route, target, remaining)
                 async with aclosing(endpoint.stream(request)) as reader:
                     while True:
                         try:

@@ -15,8 +15,6 @@ T = TypeVar("T")
 TRANSIENT_ERRORS = frozenset({"timeout", "rate_limited", "server", "connection"})
 RETRYABLE_ERROR_KINDS = TRANSIENT_ERRORS | {"empty", "unknown"}
 
-# 没有 error_kind 的旧结果（测试替身、其他实现）按 outcome 判断。
-_LEGACY_RETRY_OUTCOMES = frozenset({"timeout", "empty", "error"})
 # 再试之前停多久（秒）。限流要多等一会儿，别立刻撞第二次。
 RETRY_PAUSE_SECONDS: dict[str, float] = {
     "rate_limited": 3.0,
@@ -40,10 +38,10 @@ def error_kind(result: object) -> str:
 def should_retry(result: object) -> bool:
     if getattr(result, "message", None) is not None:
         return False
-    retryable = getattr(result, "retryable", None)
-    if isinstance(retryable, bool) and getattr(result, "error_kind", ""):
-        return retryable
-    return str(getattr(result, "outcome", "")) in _LEGACY_RETRY_OUTCOMES
+    if getattr(result, "retryable", None) is False:
+        return False
+    kind = error_kind(result)
+    return kind in RETRYABLE_ERROR_KINDS or kind == "error"
 
 
 def retry_after_seconds(exc: BaseException) -> float | None:

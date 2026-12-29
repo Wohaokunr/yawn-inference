@@ -18,6 +18,8 @@ from .usage import usage_tokens
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 
+    from .clients import ClientPool
+
 
 def request_params(
     model: str,
@@ -87,10 +89,12 @@ class Endpoint:
     base_url: str = ""
     provider: str = ""
     disable_retries: bool = field(default=False, kw_only=True)
+    pool: ClientPool | None = field(default=None, kw_only=True)
     capabilities: ModelCapabilities = field(init=False)
     _scope: str = field(init=False)
     params: dict[str, Any] = field(default_factory=dict, init=False)
     response: Any = field(default=None, init=False)
+    result: Completion | None = field(default=None, init=False)
     usage: dict[str, int] = field(default_factory=dict, init=False)
     first_text_seconds: float | None = field(default=None, init=False)
 
@@ -106,10 +110,22 @@ class Endpoint:
             getattr(self.client, "api_key", None),
         )
         self._scope = hashlib.sha256(repr(identity).encode()).hexdigest()
+        if self.pool is not None and self._scope in self.pool.unsupported_choices:
+            self.without_choice = True
 
     @property
     def _native(self) -> bool:
         return self.capabilities.protocol == "deepseek"
+
+    def chat_message(self) -> Any:
+        """Project the last result to the Chat SDK interface on demand."""
+        if self.result is None:
+            return None
+        if not self.responses:
+            return self.response.choices[0].message
+        from .openai import response_message
+
+        return response_message(self.result)
 
     def observation(self) -> tuple[dict[str, Any], Any]:
         """Expose public turns and usage, never replay state or reasoning text."""
@@ -132,25 +148,27 @@ class Endpoint:
                 usage=getattr(raw, "usage", None),
                 answers=getattr(raw, "answers", None) or [],
             )
-        if not getattr(raw, "choices", None):
+        result = self.result
+        if result is None:
             return params, None
-        choice = raw.choices[0]
         message = SimpleNamespace(
-            content=getattr(choice.message, "content", None),
-            tool_calls=getattr(choice.message, "tool_calls", None),
+            content=result.text,
+            tool_calls=[
+                SimpleNamespace(id=call.id, type="function", function=call)
+                for call in result.calls
+            ],
         )
         return params, SimpleNamespace(
             id=getattr(raw, "id", None),
             model=self.model,
             usage=getattr(raw, "usage", None),
-            choices=[
-                SimpleNamespace(message=message, finish_reason=choice.finish_reason)
-            ],
+            choices=[SimpleNamespace(message=message, finish_reason=result.finish)],
         )
 
     def _start(self, request: Request) -> tuple[Any, float]:
         deadline = time.monotonic() + self.timeout
         self.response = None
+        self.result = None
         self.usage = {}
         self.params = {}
         self.first_text_seconds = None
@@ -234,6 +252,8 @@ class Endpoint:
                 if choice is None or not tool_choice_unsupported(exc):
                     raise
                 self.without_choice = True
+                if self.pool is not None:
+                    self.pool.unsupported_choices.add(self._scope)
 
     async def stream(
         self, request: Request, *, route: str = "completion"
@@ -252,7 +272,7 @@ class Endpoint:
                 replay=self._native and bool(request.tools),
             ):
                 self.usage.update(part.usage)
-                if part.index is not None and request.tool_choice == "none":
+                if part.index is not None and not request.allows_calls:
                     raise InferenceError("invalid_tool_calls")
                 if part.text:
                     if self.first_text_seconds is None and part.text.strip():
@@ -283,30 +303,31 @@ class Endpoint:
                 raise InferenceError(
                     "server" if raw.status == "failed" else "incomplete"
                 )
-            raw = response_completion(raw, scope=self._scope, replay_text=replay)
-        self.response = raw
-        if not raw.choices:
-            raise InferenceError("empty")
-        choice = raw.choices[0]
-        if choice.finish_reason == "length" and getattr(
-            choice.message, "tool_calls", None
-        ):
-            raise InferenceError("invalid_tool_calls")
-        result = message_result(choice.message, choice.finish_reason, self.usage)
-        if result.calls and request.tool_choice == "none":
+            result = response_completion(
+                raw, self.usage, scope=self._scope, replay_text=replay
+            )
+        else:
+            if not raw.choices:
+                raise InferenceError("empty")
+            choice = raw.choices[0]
+            result = message_result(choice.message, choice.finish_reason, self.usage)
+            reasoning = getattr(choice.message, "reasoning_content", None)
+            if (
+                replay
+                and isinstance(reasoning, str)
+                and result.finish in {"stop", "tool_calls"}
+            ):
+                result = replace(
+                    result, continuation=ChatReplay(self._scope, reasoning)
+                )
+        if result.calls and not request.allows_calls:
             raise InferenceError("invalid_tool_calls")
         if self._native:
             _check_finish(result.finish)
             if result.finish == "stop" and not result.calls and _json_mode(request):
                 _validate_object(result.text)
-        reasoning = getattr(choice.message, "reasoning_content", None)
-        if (
-            replay
-            and not self.responses
-            and isinstance(reasoning, str)
-            and result.finish in {"stop", "tool_calls"}
-        ):
-            result = replace(result, continuation=ChatReplay(self._scope, reasoning))
+        self.response = raw
+        self.result = result
         return result
 
 
@@ -340,6 +361,8 @@ def message_result(
     reason = finish or ("tool_calls" if parts else "stop")
     if getattr(message, "refusal", None):
         reason = "content_filter"
+    if reason == "length" and parts:
+        raise InferenceError("invalid_tool_calls")
     if reason not in {"stop", "tool_calls"}:
         parts = ()
     calls = []
@@ -347,16 +370,13 @@ def message_result(
         fn = getattr(part, "function", None)
         if fn is None or getattr(part, "type", "function") != "function":
             raise InferenceError("invalid_tool_calls")
-        identity = getattr(part, "id", None)
-        name = getattr(fn, "name", None)
-        args = getattr(fn, "arguments", None)
-        if (
-            not isinstance(identity, str)
-            or not isinstance(name, str)
-            or not isinstance(args, str)
-        ):
-            raise InferenceError("invalid_tool_calls")
-        calls.append(Invocation(identity, name, args))
+        calls.append(
+            Invocation(
+                getattr(part, "id", None),
+                getattr(fn, "name", None),
+                getattr(fn, "arguments", None),
+            )
+        )
     return Completion(
         (getattr(message, "content", None) or "") if reason != "content_filter" else "",
         tuple(calls),
@@ -414,13 +434,14 @@ async def response_deltas(
                 from .openai import response_completion
 
                 final = chunk.response
-                items = getattr(final, "output", None)
-                if items:
-                    choice = response_completion(
-                        final, scope=scope, replay_text=replay
-                    ).choices[0]
-                    value = message_result(
-                        choice.message, choice.finish_reason, usage_tokens(final)
+                # A malformed or disabled tool call can abort dispatch before the
+                # terminal delta. Account for the provider's final usage first.
+                usage = usage_tokens(final)
+                if usage:
+                    yield Delta(usage=usage)
+                if getattr(final, "output", None):
+                    value = response_completion(
+                        final, usage, scope=scope, replay_text=replay
                     )
                     if not has_text and value.text and value.finish == "stop":
                         yield Delta(text=value.text)
@@ -433,11 +454,10 @@ async def response_deltas(
                         )
                     yield Delta(
                         finish=value.finish,
-                        usage=value.usage,
                         continuation=value.continuation,
                     )
                 else:
-                    yield Delta(finish="stop", usage=usage_tokens(final))
+                    yield Delta(finish="stop")
                 return
             continue
         if usage := usage_tokens(chunk):

@@ -5,10 +5,12 @@ from unittest.mock import AsyncMock, patch
 from yawn_inference import (
     Client,
     Delta,
+    Endpoint,
     InferenceError,
     Request,
     Route,
     StreamCollector,
+    collect_stream,
     response_deltas,
     usage_tokens,
 )
@@ -35,6 +37,36 @@ class StreamTests(unittest.IsolatedAsyncioTestCase):
             state.feed(part)
         self.assertEqual(state.result().finish, "content_filter")
         self.assertEqual(state.result().calls, ())
+
+    async def test_disabled_responses_call_keeps_usage_and_closes_stream(self):
+        call = SimpleNamespace(
+            type="function_call",
+            call_id="c",
+            name="write",
+            arguments="{}",
+            model_dump=lambda **_: {},
+        )
+        final = SimpleNamespace(
+            status="completed",
+            incomplete_details=None,
+            output=[call],
+            usage={"input_tokens": 3, "output_tokens": 2},
+        )
+
+        class Stream:
+            close = AsyncMock()
+
+            async def __aiter__(self):
+                yield SimpleNamespace(type="response.completed", response=final)
+
+        endpoint = Endpoint(None, "model", 1, responses=True)
+        with (
+            patch("yawn_inference.transport.request_completion", return_value=Stream()),
+            self.assertRaisesRegex(InferenceError, "invalid_tool_calls"),
+        ):
+            await collect_stream(endpoint.stream(Request(())))
+        Stream.close.assert_awaited_once()
+        self.assertEqual(endpoint.usage["total_tokens"], 5)
 
     def test_arguments_require_an_index(self):
         for index in (None, True, -1):

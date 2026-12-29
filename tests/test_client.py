@@ -59,6 +59,44 @@ class Tests(unittest.IsolatedAsyncioTestCase):
             await endpoint.decide(Request(()), [{"type": "predicate", "name": "ok"}])
         send.assert_not_called()
 
+    async def test_unsolicited_call_is_not_a_text_completion(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        call = SimpleNamespace(
+            id="c", function=SimpleNamespace(name="write", arguments="{}")
+        )
+        msg = SimpleNamespace(tool_calls=[call], content="unexpected")
+        choice = SimpleNamespace(message=msg, finish_reason="tool_calls")
+        send = AsyncMock(
+            return_value=SimpleNamespace(choices=[choice], usage={"total_tokens": 7})
+        )
+        sdk = SimpleNamespace(
+            chat=SimpleNamespace(completions=SimpleNamespace(create=send))
+        )
+        endpoint = Endpoint(sdk, "m", 1)
+        for request in (
+            Request(()),
+            Request((), ({"type": "function"},), tool_choice="none"),
+        ):
+            with self.assertRaisesRegex(InferenceError, "invalid_tool_calls"):
+                await endpoint.complete(request)
+            self.assertIsNone(endpoint.result)
+            self.assertEqual(endpoint.usage, {"total_tokens": 7})
+
+    def test_retry_respects_classified_errors_without_a_host_property(self):
+        from types import SimpleNamespace
+
+        from yawn_inference.retry import should_retry
+
+        for kind in ("revoked", "auth", "quota", "invalid_tool_calls"):
+            self.assertFalse(
+                should_retry(SimpleNamespace(outcome="error", error_kind=kind))
+            )
+        self.assertTrue(
+            should_retry(SimpleNamespace(outcome="error", error_kind="server"))
+        )
+
     def test_reject_ambiguous_calls_in_complete_responses(self):
         from types import SimpleNamespace
 
@@ -101,6 +139,38 @@ class Tests(unittest.IsolatedAsyncioTestCase):
                 create.assert_awaited_once()
             self.assertEqual(gate.await_count, 2)
             self.assertEqual(request.tools, tools)
+
+    async def test_choice_cache_is_scoped_to_connection_model_and_protocol(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        from yawn_inference import ClientPool
+
+        pool = ClientPool()
+        choice = SimpleNamespace(
+            message=SimpleNamespace(content="ok"), finish_reason="stop"
+        )
+        send = AsyncMock(
+            side_effect=[
+                Exception("unsupported tool_choice"),
+                SimpleNamespace(choices=[choice]),
+            ]
+        )
+        sdk = SimpleNamespace(
+            api_key="one",
+            chat=SimpleNamespace(completions=SimpleNamespace(create=send)),
+        )
+        request = Request((), ({"type": "function"},), tool_choice="none")
+        await Endpoint(sdk, "m", 1, pool=pool).complete(request)
+        self.assertTrue(Endpoint(sdk, "m", 1, pool=pool).without_choice)
+        self.assertFalse(Endpoint(sdk, "m2", 1, pool=pool).without_choice)
+        self.assertFalse(
+            Endpoint(sdk, "m", 1, pool=pool, responses=True).without_choice
+        )
+        sdk.api_key = "two"
+        self.assertFalse(Endpoint(sdk, "m", 1, pool=pool).without_choice)
+        await pool.close()
+        self.assertFalse(pool.unsupported_choices)
 
     async def test_guarded_stream_disables_sdk_retries_and_rechecks_fallback(self):
         from types import SimpleNamespace
