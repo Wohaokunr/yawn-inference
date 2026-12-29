@@ -22,6 +22,10 @@ For a shared `Client`, use `await asyncio.wait_for(client.complete(request), rem
 
 ## Using an existing SDK connection
 
+`Request.max_tokens` is a positive, per-response output cap. A provider may reject a low cap. The library never raises it to a provider minimum. When `Client.complete` retries a billed failure, the returned usage sums only counters reported by every billed attempt. The client's counters also include unsuccessful requests. An interrupted stream may have no final usage report.
+
+Treat streamed text as provisional until collection finishes. Responses can supply a missing suffix on completion. A conflicting final text fails with `stream_mismatch`. A forced function choice rejects calls to other functions even after fallback. The application must still validate tool arguments and authorize dispatch. Changing assistant text or the associated calls invalidates private replay data.
+
 Use one `Endpoint(sdk_client, model, timeout, responses=False)` per exchange. It borrows the connection and exposes the encoded parameters, response and usage for local observers. Treat all three as private. `complete(request)` and `stream(request)` share the same request options as Client. For streams the endpoint timeout applies to acquisition and each idle interval. Client additionally enforces a total deadline.
 
 Use `await endpoint.decide(request, questions)` for named decisions. It shares authorization, timeout and usage accounting with generation. Both Chat and Responses return a normalized `Completion` from `complete` or `endpoint.result`. For replay, pass its opaque continuation to `assistant_payload`. Use `await collect_stream(endpoint.stream(request), on_text=preview)` for provisional text and a single final result. The reader closes even if the callback fails.

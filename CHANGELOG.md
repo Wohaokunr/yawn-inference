@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.9 — local candidate
+
+- Keep request guards in the caller's task through retries and stream reads. Check forced tool names after provider fallback and account for trailing usage on rejected streams.
+- Respect the caller's exact output limit. Include reported costs of billed retries in the completion and preserve unknown counters.
+- Reconcile Responses previews with terminal text before releasing calls. Drop interrupted calls and discard private continuations after changes to public text, arguments or call order.
+
 ## 0.1.8 — local candidate
 
 - Share request capacity with a caller-owned `RequestQueue`. Both priorities consume the same timeout while waiting and release slots on cancellation.
