@@ -1,5 +1,6 @@
 import asyncio
 import unittest
+from unittest.mock import AsyncMock
 
 from yawn_inference import (
     Client,
@@ -14,6 +15,11 @@ from yawn_inference import (
     message_result,
     response_deltas,
 )
+
+
+class OfflineTransport:
+    def __init__(self, send: AsyncMock):
+        self.complete = send
 
 
 class Tests(unittest.IsolatedAsyncioTestCase):
@@ -39,7 +45,7 @@ class Tests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(state.result().continuation)
 
     def test_edited_turn_cannot_reintroduce_old_calls_from_continuation(self):
-        from types import SimpleNamespace
+        from openai.types.responses import Response
 
         from yawn_inference import assistant_payload
         from yawn_inference.openai import input_items, response_completion
@@ -50,9 +56,8 @@ class Tests(unittest.IsolatedAsyncioTestCase):
             "call_id": "id",
             "arguments": '{"k":1}',
         }
-        item = SimpleNamespace(**old, model_dump=lambda **_: old)
-        raw = SimpleNamespace(
-            status="completed", incomplete_details=None, output=[item]
+        raw = Response.model_construct(
+            status="completed", incomplete_details=None, output=[old]
         )
         state = response_completion(raw, {}, scope="a").continuation
         turn = assistant_payload(
@@ -70,7 +75,7 @@ class Tests(unittest.IsolatedAsyncioTestCase):
 
     async def test_retry_usage_is_per_request_and_counts_each_bill_once(self):
         from types import SimpleNamespace
-        from unittest.mock import AsyncMock, patch
+        from unittest.mock import patch
 
         def raw(finish, **usage):
             msg = SimpleNamespace(content="ok")
@@ -114,8 +119,7 @@ class Tests(unittest.IsolatedAsyncioTestCase):
                 Request((), max_tokens=invalid)
 
     async def test_client_guard_uses_owner_and_rechecks_after_retry(self):
-        from types import SimpleNamespace
-        from unittest.mock import AsyncMock, patch
+        from unittest.mock import patch
 
         owner = asyncio.current_task()
         send = AsyncMock(side_effect=InferenceError("server"))
@@ -126,7 +130,7 @@ class Tests(unittest.IsolatedAsyncioTestCase):
 
         async with Client(
             {"default": Route("m", "https://example.invalid", "k")},
-            transport=SimpleNamespace(complete=send),
+            transport=OfflineTransport(send),
             retries=1,
         ) as client:
             with (
@@ -138,7 +142,6 @@ class Tests(unittest.IsolatedAsyncioTestCase):
 
     async def test_named_choice_rejects_other_calls_even_after_fallback(self):
         from types import SimpleNamespace as NS
-        from unittest.mock import AsyncMock
 
         tools = tuple(
             {"type": "function", "function": {"name": name}}
@@ -153,20 +156,18 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(InferenceError, "invalid_tool_calls"):
             await endpoint.complete(request)
         self.assertEqual(endpoint.usage, raw.usage)
+        assert create.await_args is not None
         self.assertEqual(create.await_args.kwargs["tools"], [tools[0]])
         reply = Completion(calls=(Invocation("w", "write", "{}"),), usage=raw.usage)
         async with Client(
             {"default": Route("m", "https://example.invalid", "k")},
-            transport=NS(complete=AsyncMock(return_value=reply)),
+            transport=OfflineTransport(AsyncMock(return_value=reply)),
         ) as client:
             with self.assertRaisesRegex(InferenceError, "invalid_tool_calls"):
                 await client.complete(request)
             self.assertEqual(client.usage, raw.usage)
 
     async def test_custom_transport_cannot_bypass_disabled_tools(self):
-        from types import SimpleNamespace
-        from unittest.mock import AsyncMock
-
         reply = Completion(
             calls=(Invocation("id", "write", "{}"),),
             finish="tool_calls",
@@ -175,7 +176,7 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         send = AsyncMock(return_value=reply)
         async with Client(
             {"default": Route("m", "https://example.invalid", "k")},
-            transport=SimpleNamespace(complete=send),
+            transport=OfflineTransport(send),
             retries=1,
         ) as client:
             tools = ({"type": "function", "function": {"name": "write"}},)
@@ -213,7 +214,7 @@ class Tests(unittest.IsolatedAsyncioTestCase):
 
     async def test_decision_keeps_usage_and_disables_unchecked_retries(self):
         from types import SimpleNamespace
-        from unittest.mock import AsyncMock, Mock
+        from unittest.mock import Mock
 
         response = SimpleNamespace(
             answers=[SimpleNamespace(name="ok", type="refusal")],
@@ -233,12 +234,12 @@ class Tests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(endpoint.usage["total_tokens"], 8)
             params, observed = endpoint.observation()
             self.assertEqual(observed.answers, response.answers)
+            assert create.await_args is not None
             self.assertEqual(params, create.await_args.kwargs)
             self.assertNotIn("current", params)
 
     async def test_access_deadline_stays_in_callers_task(self):
         from types import SimpleNamespace
-        from unittest.mock import AsyncMock
 
         caller = asyncio.current_task()
         send = AsyncMock()
@@ -256,7 +257,6 @@ class Tests(unittest.IsolatedAsyncioTestCase):
 
     async def test_unsolicited_call_is_not_a_text_completion(self):
         from types import SimpleNamespace
-        from unittest.mock import AsyncMock
 
         call = SimpleNamespace(
             id="c", function=SimpleNamespace(name="write", arguments="{}")
@@ -303,7 +303,6 @@ class Tests(unittest.IsolatedAsyncioTestCase):
 
     async def test_choice_fallback_rechecks_permission_and_preserves_input(self):
         from types import SimpleNamespace
-        from unittest.mock import AsyncMock
 
         tools = tuple(
             {"type": "function", "function": {"name": name}}
@@ -326,6 +325,7 @@ class Tests(unittest.IsolatedAsyncioTestCase):
             if allowed:
                 reply = await endpoint.complete(request)
                 self.assertEqual(reply.usage, {"total_tokens": 9})
+                assert create.await_args is not None
                 self.assertEqual(create.await_args.kwargs["tools"], list(tools[1:]))
                 self.assertNotIn("tool_choice", endpoint.params)
             else:
@@ -337,7 +337,6 @@ class Tests(unittest.IsolatedAsyncioTestCase):
 
     async def test_choice_cache_is_scoped_to_connection_model_and_protocol(self):
         from types import SimpleNamespace
-        from unittest.mock import AsyncMock
 
         from yawn_inference import ClientPool
 
@@ -369,7 +368,7 @@ class Tests(unittest.IsolatedAsyncioTestCase):
 
     async def test_guarded_stream_disables_sdk_retries_and_rechecks_fallback(self):
         from types import SimpleNamespace
-        from unittest.mock import AsyncMock, Mock
+        from unittest.mock import Mock
 
         send = AsyncMock(side_effect=Exception("unsupported tool_choice"))
         guarded = SimpleNamespace(
@@ -387,12 +386,13 @@ class Tests(unittest.IsolatedAsyncioTestCase):
             await anext(endpoint.stream(request))
         client.with_options.assert_called_once_with(max_retries=0)
         send.assert_awaited_once()
+        assert send.await_args is not None
         self.assertNotIn("current", send.await_args.kwargs)
         self.assertEqual(client.max_retries, 2)
 
     async def test_rejected_batch_preserves_usage(self):
         from types import SimpleNamespace
-        from unittest.mock import AsyncMock, patch
+        from unittest.mock import patch
 
         choice = SimpleNamespace(
             message=SimpleNamespace(tool_calls=[None]), finish_reason="length"
@@ -449,9 +449,10 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         started = asyncio.Event()
 
         class Slow:
-            async def complete(self, route, request, timeout):
+            async def complete(self, route, request, timeout) -> Completion:
                 started.set()
                 await asyncio.Event().wait()
+                raise AssertionError("Expected cancellation")
 
         async with Client(
             {"default": Route("a", "https://example.invalid", "a")},

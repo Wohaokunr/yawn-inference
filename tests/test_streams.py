@@ -114,36 +114,34 @@ class StreamTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(Stream.close.await_count, 3)
 
     async def test_responses_terminal_event_matches_nonstreaming_completion(self):
+        from openai.types.responses import Response
+
         from yawn_inference.openai import response_completion
 
-        text = SimpleNamespace(type="output_text", text="Looking up")
-        message = SimpleNamespace(
-            type="message", content=[text], model_dump=lambda **_: {}
-        )
-        call = SimpleNamespace(
-            type="function_call",
-            call_id="c",
-            name="read",
-            arguments="{}",
-            model_dump=lambda **_: {},
-        )
+        text = {"type": "output_text", "text": "Looking up"}
+        message = {"type": "message", "content": [text]}
+        call = {
+            "type": "function_call",
+            "call_id": "c",
+            "name": "read",
+            "arguments": "{}",
+        }
+        usage = {"total_tokens": 7}
 
         async def chunks(response):
             yield SimpleNamespace(type=f"response.{response.status}", response=response)
 
         for reason in (None, "max_output_tokens", "content_filter"):
             with self.subTest(reason=reason):
-                final = SimpleNamespace(
+                final = Response.model_construct(
                     status="incomplete" if reason else "completed",
-                    incomplete_details=SimpleNamespace(reason=reason)
-                    if reason
-                    else None,
+                    incomplete_details={"reason": reason} if reason else None,
                     output=[message, call],
-                    usage={"total_tokens": 7},
+                    usage=usage,
                 )
                 stream = response_deltas(chunks(final), responses=True, idle_timeout=1)
                 result = await collect_stream(stream)
-                self.assertEqual(result, response_completion(final, final.usage))
+                self.assertEqual(result, response_completion(final, usage))
                 if reason:
                     self.assertFalse(result.calls)
                     self.assertIsNone(result.continuation)

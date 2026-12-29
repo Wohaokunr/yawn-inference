@@ -11,6 +11,7 @@ from yawn_inference import (
     model_capabilities,
     request_params,
 )
+from yawn_inference.model import ChatReplay
 from yawn_inference.openai import assistant_turn
 
 URL = "https://api.deepseek.com/v1"
@@ -325,6 +326,7 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(
                 [(c.id, c.arguments) for c in value.calls], [("a", "{}"), ("b", "{}")]
             )
+            assert isinstance(value.continuation, ChatReplay)
             self.assertEqual(value.continuation.reasoning_content, "onetwo")
             self.assertEqual(
                 value.usage,
@@ -369,9 +371,10 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
 
         from yawn_inference.retry import complete_with_retry, retry_after_seconds
 
-        error = Exception()
-        error.response = NS(headers={"retry-after": "3", "retry-after-ms": "25000"})
-        delay = retry_after_seconds(error)
+        class RateLimitError(Exception):
+            response = NS(headers={"retry-after": "3", "retry-after-ms": "25000"})
+
+        delay = retry_after_seconds(RateLimitError())
         self.assertEqual(delay, 25)
         task = AsyncMock(
             return_value=NS(
