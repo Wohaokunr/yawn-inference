@@ -289,10 +289,6 @@ class Endpoint:
         replay = self._native and bool(request.tools)
         self.usage = usage_tokens(raw)
         if self.responses:
-            if raw.error or raw.status not in {"completed", "incomplete", None}:
-                raise InferenceError(
-                    "server" if raw.status == "failed" else "incomplete"
-                )
             result = response_completion(
                 raw, self.usage, scope=self._scope, replay_text=replay
             )
@@ -356,17 +352,14 @@ def message_result(
     if reason not in {"stop", "tool_calls"}:
         parts = ()
     calls = []
-    for part in parts:
-        fn = getattr(part, "function", None)
-        if fn is None or getattr(part, "type", "function") != "function":
-            raise InferenceError("invalid_tool_calls")
-        calls.append(
-            Invocation(
-                getattr(part, "id", None),
-                getattr(fn, "name", None),
-                getattr(fn, "arguments", None),
-            )
-        )
+    try:
+        for part in parts:
+            if getattr(part, "type", "function") != "function":
+                raise InferenceError("invalid_tool_calls")
+            fn = part.function
+            calls.append(Invocation(part.id, fn.name, fn.arguments))
+    except AttributeError:
+        raise InferenceError("invalid_tool_calls") from None
     return Completion(
         (getattr(message, "content", None) or "") if reason != "content_filter" else "",
         tuple(calls),
@@ -392,7 +385,7 @@ async def response_deltas(
     scope: str = "",
     replay: bool = False,
 ) -> AsyncIterator[Delta]:
-    from .openai import ChatReplay
+    from .openai import ChatReplay, response_completion
 
     source = stream.__aiter__()
     reasoning: list[str] = []
@@ -407,47 +400,39 @@ async def response_deltas(
                 raise InferenceError("stream_interrupted") from None
             return
         if responses:
-            if chunk.type in {"response.failed", "response.incomplete", "error"}:
-                if usage := usage_tokens(getattr(chunk, "response", None)):
-                    yield Delta(usage=usage)
-                details = getattr(
-                    getattr(chunk, "response", None), "incomplete_details", None
-                )
-                if getattr(details, "reason", None) == "content_filter":
-                    yield Delta(finish="content_filter")
-                    return
-                raise InferenceError("incomplete")
             if chunk.type == "response.output_text.delta":
                 has_text |= bool(chunk.delta)
                 yield Delta(text=chunk.delta)
-            elif chunk.type == "response.completed":
-                from .openai import response_completion
-
-                final = chunk.response
+            elif chunk.type in {
+                "response.completed",
+                "response.incomplete",
+                "response.failed",
+                "error",
+            }:
+                final = getattr(chunk, "response", None)
                 # A malformed or disabled tool call can abort dispatch before the
                 # terminal delta. Account for the provider's final usage first.
                 usage = usage_tokens(final)
                 if usage:
                     yield Delta(usage=usage)
-                if getattr(final, "output", None):
-                    value = response_completion(
-                        final, usage, scope=scope, replay_text=replay
-                    )
-                    if not has_text and value.text and value.finish == "stop":
-                        yield Delta(text=value.text)
-                    for index, call in enumerate(value.calls):
-                        yield Delta(
-                            index=index,
-                            call_id=call.id,
-                            name=call.name,
-                            arguments=call.arguments,
-                        )
+                if final is None or (
+                    chunk.type != "response.completed"
+                    and getattr(final, "status", None) not in {"failed", "incomplete"}
+                ):
+                    raise InferenceError("incomplete")
+                value = response_completion(
+                    final, usage, scope=scope, replay_text=replay
+                )
+                for index, call in enumerate(value.calls):
                     yield Delta(
-                        finish=value.finish,
-                        continuation=value.continuation,
+                        index=index,
+                        call_id=call.id,
+                        name=call.name,
+                        arguments=call.arguments,
                     )
-                else:
-                    yield Delta(finish="stop")
+                if not has_text and value.text:
+                    yield Delta(text=value.text)
+                yield Delta(finish=value.finish, continuation=value.continuation)
                 return
             continue
         if usage := usage_tokens(chunk):

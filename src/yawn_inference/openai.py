@@ -8,6 +8,7 @@ import json
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from .errors import InferenceError
 from .model import Completion, Invocation
 
 if TYPE_CHECKING:
@@ -212,6 +213,12 @@ def response_completion(
 ) -> Completion:
     """一次性转换输出。截断、拒答和失败都不能执行半截的工具调用。"""
 
+    if getattr(response, "error", None) or response.status not in {
+        "completed",
+        "incomplete",
+        None,
+    }:
+        raise InferenceError("server" if response.status == "failed" else "incomplete")
     calls = []
     texts = []
     refused = False
@@ -219,7 +226,7 @@ def response_completion(
     for item in response.output:
         if getattr(item, "status", None) in {"in_progress", "incomplete"}:
             partial = True
-        if item.type == "function_call":
+        if item.type == "function_call" and not partial:
             calls.append(Invocation(item.call_id, item.name, item.arguments))
         elif item.type == "message":
             for part in item.content:
@@ -227,15 +234,16 @@ def response_completion(
                     texts.append(part.text)
                 elif part.type == "refusal":
                     refused = True
-    finish = "tool_calls" if calls else "stop"
-    if partial or refused or response.status not in {None, "completed"}:
+    if partial or refused:
         why = getattr(response.incomplete_details, "reason", None)
-        truncated = partial and why != "content_filter" and not refused
-        finish = "length" if truncated else "content_filter"
-        calls.clear()
-        texts.clear()
+        if refused or why == "content_filter":
+            return Completion(finish="content_filter", usage=usage)
+        if why not in {None, "max_output_tokens", "max_messages"}:
+            raise InferenceError("incomplete")
+        return Completion(finish="length", usage=usage)
+    finish = "tool_calls" if calls else "stop"
     replay = None
-    if calls or (replay_text and finish == "stop"):
+    if calls or replay_text:
         replay = _ResponseReplay(
             scope,
             [i.model_dump(mode="json", exclude_none=True) for i in response.output],

@@ -17,6 +17,41 @@ from yawn_inference import (
 
 
 class StreamTests(unittest.IsolatedAsyncioTestCase):
+    async def test_responses_terminal_event_matches_nonstreaming_completion(self):
+        from yawn_inference.openai import response_completion
+
+        text = SimpleNamespace(type="output_text", text="Looking up")
+        message = SimpleNamespace(
+            type="message", content=[text], model_dump=lambda **_: {}
+        )
+        call = SimpleNamespace(
+            type="function_call",
+            call_id="c",
+            name="read",
+            arguments="{}",
+            model_dump=lambda **_: {},
+        )
+
+        async def chunks(response):
+            yield SimpleNamespace(type=f"response.{response.status}", response=response)
+
+        for reason in (None, "max_output_tokens", "content_filter"):
+            with self.subTest(reason=reason):
+                final = SimpleNamespace(
+                    status="incomplete" if reason else "completed",
+                    incomplete_details=SimpleNamespace(reason=reason)
+                    if reason
+                    else None,
+                    output=[message, call],
+                    usage={"total_tokens": 7},
+                )
+                stream = response_deltas(chunks(final), responses=True, idle_timeout=1)
+                result = await collect_stream(stream)
+                self.assertEqual(result, response_completion(final, final.usage))
+                if reason:
+                    self.assertFalse(result.calls)
+                    self.assertIsNone(result.continuation)
+
     async def test_refused_stream_never_exposes_a_call(self):
         async def chunks():
             call = SimpleNamespace(
