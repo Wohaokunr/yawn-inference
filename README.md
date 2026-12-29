@@ -8,7 +8,7 @@ Choose a Route explicitly. Each Client owns its own connections, credentials, re
 
 Use one `Endpoint(sdk_client, model, timeout, responses=False)` per exchange. It borrows the connection and exposes the encoded parameters, response and usage for local observers. Treat all three as private. `complete(request)` and `stream(request)` share the same request options as Client. For streams the endpoint timeout applies to acquisition and each idle interval. Client additionally enforces a total deadline.
 
-When a provider rejects a tool choice, the endpoint retries once with the restricted tool list within the original deadline. Its optional async `current` callback must return True before each dispatch. Disable SDK retries if every attempt needs a fresh check. The calling application owns the lifetime of borrowed connections.
+When a provider rejects a tool choice, the endpoint retries once with the restricted tool list within the original deadline. An async `current` callback on a Request or Endpoint must return True before each dispatch. Guarded requests use an SDK client view with retries disabled. Client checks access before every custom transport attempt. A custom transport that queues or retries internally must also await `request.check_access()` before sending. The calling application owns the lifetime of borrowed connections.
 
 ## Local build
 

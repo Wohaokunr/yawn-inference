@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.5 — local candidate
+
+Check request access on each dispatch, including retries and streaming fallback. Disable implicit retries for guarded borrowed SDK clients.
+
 ## 0.1.4 — local candidate
 
 Scope Flash/Pro capabilities and private continuations to the selected Chat or Responses endpoint. Normalize thinking and forced calls, file blocks and JSON output. Recover interleaved streams, detect missing finish events, honor retry hints and measure first visible text. Report safety and reasoning token subsets separately.

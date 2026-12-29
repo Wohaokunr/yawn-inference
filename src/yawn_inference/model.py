@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from dataclasses import KW_ONLY, dataclass, field
 from typing import Any, Literal
 
@@ -41,6 +42,14 @@ class Request:
     response_format: dict[str, Any] | None = field(default=None, repr=False)
     thinking: Literal["enabled", "disabled"] | None = None
     extra_body: dict[str, Any] | None = field(default=None, repr=False)
+    current: Callable[[], Awaitable[bool]] | None = field(
+        default=None, repr=False, compare=False
+    )
+
+    async def check_access(self) -> None:
+        """Recheck a revocable request immediately before each transport attempt."""
+        if self.current is not None and await self.current() is not True:
+            raise InferenceError("revoked")
 
 
 @dataclass(frozen=True, slots=True)

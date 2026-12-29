@@ -59,6 +59,29 @@ class Tests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(gate.await_count, 2)
             self.assertEqual(request.tools, tools)
 
+    async def test_guarded_stream_disables_sdk_retries_and_rechecks_fallback(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, Mock
+
+        send = AsyncMock(side_effect=Exception("unsupported tool_choice"))
+        guarded = SimpleNamespace(
+            chat=SimpleNamespace(completions=SimpleNamespace(create=send))
+        )
+        client = SimpleNamespace(max_retries=2, with_options=Mock(return_value=guarded))
+        endpoint = Endpoint(client, "m", 2)
+        request = Request(
+            (),
+            ({"type": "function", "function": {"name": "f"}},),
+            tool_choice="auto",
+            current=AsyncMock(side_effect=[True, False]),
+        )
+        with self.assertRaisesRegex(InferenceError, "revoked"):
+            await anext(endpoint.stream(request))
+        client.with_options.assert_called_once_with(max_retries=0)
+        send.assert_awaited_once()
+        self.assertNotIn("current", send.await_args.kwargs)
+        self.assertEqual(client.max_retries, 2)
+
     async def test_rejected_batch_preserves_usage(self):
         from types import SimpleNamespace
         from unittest.mock import AsyncMock, patch

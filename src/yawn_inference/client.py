@@ -83,6 +83,7 @@ class Client:
         self, name: str, route: Route, request: Request, timeout: float
     ) -> Completion:
         if self._transport is not None:
+            await request.check_access()
             return await self._transport.complete(route, request, timeout)
         endpoint = Endpoint(
             self._client(name, route),

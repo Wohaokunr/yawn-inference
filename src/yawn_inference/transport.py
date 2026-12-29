@@ -148,6 +148,12 @@ class Endpoint:
         self.response = None
         self.usage = {}
         self.params = {}
+        client = self.client
+        if (self.current is not None or request.current is not None) and getattr(
+            client, "max_retries", 0
+        ):
+            # Hidden SDK retries cannot recheck access. Leave the shared client intact.
+            client = client.with_options(max_retries=0)
         while True:
             choice = request.tool_choice if request.tools else None
             if choice is not None and self.without_choice:
@@ -168,9 +174,10 @@ class Endpoint:
             )
             if self.current is not None and await self.current() is not True:
                 raise InferenceError("revoked")
+            await request.check_access()
             try:
                 return await request_completion(
-                    self.client,
+                    client,
                     self.params,
                     responses=self.responses,
                     timeout=deadline - time.monotonic(),
