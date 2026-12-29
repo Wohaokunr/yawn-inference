@@ -7,6 +7,7 @@ from yawn_inference import (
     Delta,
     Endpoint,
     InferenceError,
+    Invocation,
     Request,
     Route,
     StreamCollector,
@@ -16,6 +17,54 @@ from yawn_inference import (
 
 
 class Tests(unittest.IsolatedAsyncioTestCase):
+    async def test_custom_transport_cannot_bypass_disabled_tools(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        reply = Completion(
+            calls=(Invocation("id", "write", "{}"),),
+            finish="tool_calls",
+            usage={"total_tokens": 4},
+        )
+        send = AsyncMock(return_value=reply)
+        async with Client(
+            {"default": Route("m", "https://example.invalid", "k")},
+            transport=SimpleNamespace(complete=send),
+            retries=1,
+        ) as client:
+            tools = ({"type": "function", "function": {"name": "write"}},)
+            for request in (Request(()), Request((), tools, tool_choice="none")):
+                with self.assertRaisesRegex(InferenceError, "invalid_tool_calls"):
+                    await client.complete(request)
+            self.assertEqual(client.usage["total_tokens"], 8)
+            self.assertEqual(send.await_count, 2)
+
+    async def test_close_during_backoff_prevents_new_connections(self):
+        from unittest.mock import patch
+
+        for stream in (True, False):
+            client = Client(
+                {"default": Route("m", "https://example.invalid", "k")}, retries=1
+            )
+
+            async def close(delay, owner=client):
+                await owner.close()
+
+            with (
+                patch.object(client, "_client", return_value=None) as connect,
+                patch("yawn_inference.client.asyncio.sleep", close),
+                patch(
+                    "yawn_inference.transport.request_completion",
+                    side_effect=InferenceError("connection"),
+                ),
+                self.assertRaisesRegex(InferenceError, "closed"),
+            ):
+                if stream:
+                    await anext(client.stream(Request(())))
+                else:
+                    await client.complete(Request(()))
+            connect.assert_called_once()
+
     async def test_decision_keeps_usage_and_disables_unchecked_retries(self):
         from types import SimpleNamespace
         from unittest.mock import AsyncMock, Mock

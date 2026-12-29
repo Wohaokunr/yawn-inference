@@ -62,9 +62,12 @@ class Client:
         self._closed = True
         await self._pool.close()
 
-    def _route(self, name: str, request: Request) -> Route:
+    def _check_open(self) -> None:
         if self._closed:
             raise InferenceError("closed")
+
+    def _route(self, name: str, request: Request) -> Route:
+        self._check_open()
         route = self._routes.get(name)
         if route is None:
             raise InferenceError("no_route")
@@ -80,6 +83,7 @@ class Client:
         )
 
     def _endpoint(self, name: str, route: Route, timeout: float) -> Endpoint:
+        self._check_open()
         return Endpoint(
             self._client(name, route),
             route.model,
@@ -95,13 +99,17 @@ class Client:
     ) -> Completion:
         if self._transport is not None:
             await request.check_access()
-            return await self._transport.complete(route, request, timeout)
+            self._check_open()
+            reply = await self._transport.complete(route, request, timeout)
+            self.usage.update(reply.usage)
+            if reply.calls and not request.allows_calls:
+                raise InferenceError("invalid_tool_calls")
+            return reply
         endpoint = self._endpoint(name, route, timeout)
         try:
             return await endpoint.complete(request)
-        except Exception:
+        finally:
             self.usage.update(endpoint.usage)
-            raise
 
     async def complete(self, request: Request, *, route: str = "default") -> Completion:
         target = self._route(route, request)
@@ -111,21 +119,18 @@ class Client:
             if remaining <= 0:
                 raise InferenceError("timeout")
             try:
-                reply = await asyncio.wait_for(
+                return await asyncio.wait_for(
                     self._request(route, target, request, remaining),
                     remaining,
                 )
             except Exception as exc:  # noqa: BLE001 - normalize vendor and custom transport errors
                 await self._retry(exc, attempt, deadline)
-            else:
-                self.usage.update(reply.usage)
-                return reply
         raise InferenceError("unavailable")
 
     async def _retry(
         self, exc: Exception, attempt: int, deadline: float, *, published: bool = False
     ) -> None:
-        kind = exc.kind if isinstance(exc, InferenceError) else classify_llm_error(exc)
+        kind = classify_llm_error(exc)
         if published or attempt >= self._retries or kind not in TRANSIENT_ERRORS:
             raise InferenceError(kind) from None
         delay = max(0.2 * 2**attempt, retry_after_seconds(exc) or 0)
