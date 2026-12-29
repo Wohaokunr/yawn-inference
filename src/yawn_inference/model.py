@@ -48,7 +48,9 @@ class Request:
         default=None, repr=False, compare=False
     )
 
-    on_attempt: Callable[[], None] | None = field(default=None, repr=False, compare=False)
+    on_attempt: Callable[[], None] | None = field(
+        default=None, repr=False, compare=False
+    )
 
     def __post_init__(self) -> None:
         if self.max_tokens is not None and (
