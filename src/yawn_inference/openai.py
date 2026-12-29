@@ -36,10 +36,10 @@ class _AssistantTurn(dict[str, Any]):
     scope: str = ""
 
 
-def assistant_turn(message: object, payload: dict[str, Any]) -> dict[str, Any]:
+def assistant_turn(
+    message: object, payload: dict[str, Any], *, include_reasoning: bool = False
+) -> dict[str, Any]:
     if isinstance(message, ChatReplay):
-        # An explicit legacy replay preference must not bypass the scope check.
-        payload.pop("reasoning_content", None)
         turn = _AssistantTurn(payload)
         turn.reasoning = message
         return turn
@@ -48,6 +48,10 @@ def assistant_turn(message: object, payload: dict[str, Any]) -> dict[str, Any]:
         turn.output = message._output
         turn.scope = message._scope
         return turn
+    if include_reasoning and isinstance(
+        reasoning := getattr(message, "reasoning_content", None), str
+    ):
+        return {**payload, "reasoning_content": reasoning}
     return payload
 
 
