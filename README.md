@@ -4,6 +4,10 @@ Asynchronous model routing, streaming and provider transports.
 
 Choose a Route explicitly. Each Client owns its own connections, credentials, retry budget and token counters. Client.complete requests a single answer. Client.stream can retry a transient failure up to the first event. A published stream is never restarted. Use StreamCollector to combine interleaved arguments before consuming calls. DeepSeek media support is in yawn_inference.deepseek. The SDK never executes a requested tool.
 
+## Budgeted retries in 0.1.13
+
+`Request(messages, token_budget=1000, input_reserve=400, max_tokens=300)` allows at most 300 output tokens for the first call. A failed attempt billed at 450 leaves 550 total, including the next 400-token prompt. The next output ceiling is 150. If the balance cannot cover the input plus one output token, Client stops with budget. A missing charge on a retryable failure stops a capped request with usage_missing. A final answer can still cost more than the estimate. Preserve the actual usage. This is one logical request, not a durable account. A custom transport owns any retries it performs internally.
+
 ## Sharing request capacity
 
 The caller owns one `RequestQueue` per shared capacity limit. Supply both positive integer limits. Here, interactive and background calls share six slots and background work may occupy up to four. The default priority is `"interactive"`. Cancellation and timeouts release acquired slots. Waiting counts against the supplied timeout.

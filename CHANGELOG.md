@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.13 — local candidate
+
+Add keyword-only Request.token_budget and input_reserve. Before repeating an unpublished request, deduct known charges and reserve the prompt again. Stop on missing usage or an exhausted offer. Keep the original charge when authorization expires before a retry. Suppress nested SDK retries and implicit tool-choice fallback under a token cap.
+
 ## 0.1.12 — local candidate
 
 Align streaming retries with completion accounting. Request totals include only counters reported on every attempt. Client totals retain every reported charge, including failed attempts, without counting repeated snapshots twice. An attempt with unknown usage can now make a retried stream ineligible for a token-capped agent run.
