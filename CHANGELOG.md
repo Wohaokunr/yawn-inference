@@ -2,7 +2,7 @@
 
 ## 0.1.2 — local candidate
 
-Retry transient stream failures only before the first event, using one deadline. Request chat usage even without an output cap and account for cumulative usage once. Export protocol fallback rules for hosts.
+Retry transient stream failures only before the first event, using one deadline. Request chat usage even without an output cap and account for cumulative usage once. Share call validation across streamed and complete responses. Export protocol fallback rules and Decisions answer validation for hosts.
 
 ## 0.1.1 — local candidate
 

@@ -215,6 +215,42 @@ def response_completion(response: Response) -> ChatCompletion:
     )
 
 
+def _in_range(value: object, upper: int) -> bool:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and 0 <= value <= upper
+    )
+
+
+def decision_values(
+    answers: list[Any], questions: list[dict[str, Any]]
+) -> dict[str, float | bool | str] | None:
+    """按名称核对整批答案。拒答、缺项、越界或重复都不视为肯定判断。"""
+
+    expected = {q["name"]: q for q in questions}
+    values: dict[str, float | bool | str] = {}
+    for answer in answers:
+        question = expected.pop(answer.name, None)
+        if not question or answer.type != question["type"]:
+            return None
+        if answer.type == "predicate" and _in_range(answer.probability, 1):
+            values[answer.name] = answer.probability
+        elif (
+            answer.type == "choice"
+            and isinstance(answer.choice, (str, bool))
+            and answer.choice in [option["value"] for option in question["choices"]]
+        ):
+            values[answer.name] = answer.choice
+        elif answer.type == "score" and _in_range(
+            answer.score, len(question["levels"]) - 1
+        ):
+            values[answer.name] = answer.score
+        else:
+            return None
+    return values if not expected and len(values) == len(questions) else None
+
+
 def without_tool_choice(
     tools: list[ChatCompletionToolParam], tool_choice: object
 ) -> list[ChatCompletionToolParam]:

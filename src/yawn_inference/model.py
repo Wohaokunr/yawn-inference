@@ -51,6 +51,15 @@ class Completion:
     usage: dict[str, int] = field(default_factory=dict)
     continuation: object = field(default=None, repr=False, compare=False)
 
+    def __post_init__(self) -> None:
+        calls = self.calls
+        if (
+            (self.finish == "tool_calls" and not calls)
+            or any(not call.id or not call.name for call in calls)
+            or len({call.id for call in calls}) != len(calls)
+        ):
+            raise InferenceError("invalid_tool_calls")
+
 
 @dataclass(frozen=True, slots=True)
 class Delta:
@@ -106,12 +115,6 @@ class StreamCollector:
         calls = tuple(self._calls[k] for k in sorted(self._calls))
         if self._finish not in {"stop", "tool_calls"}:
             calls = ()
-        if (
-            (self._finish == "tool_calls" and not calls)
-            or any(not call.id or not call.name for call in calls)
-            or len({call.id for call in calls}) != len(calls)
-        ):
-            raise InferenceError("invalid_tool_calls")
         return Completion(
             "".join(self._text),
             calls,

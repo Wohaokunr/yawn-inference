@@ -9,11 +9,21 @@ from yawn_inference import (
     Request,
     Route,
     StreamCollector,
+    message_result,
     response_deltas,
 )
 
 
 class Tests(unittest.IsolatedAsyncioTestCase):
+    def test_reject_ambiguous_calls_in_complete_responses(self):
+        from types import SimpleNamespace
+
+        fn = SimpleNamespace(name="lookup", arguments="{}")
+        call = SimpleNamespace(id="id1", function=fn)
+        for batch in ([], [call, call], [SimpleNamespace(id="", function=fn)]):
+            with self.assertRaisesRegex(InferenceError, "invalid_tool_calls"):
+                message_result(SimpleNamespace(tool_calls=batch), "tool_calls")
+
     async def test_usage_before_terminal_error(self):
         from types import SimpleNamespace
 
