@@ -29,6 +29,13 @@ class Transport(Protocol):
     ) -> Completion: ...
 
 
+def _combined(prior: dict[str, int] | None, current: dict[str, int]) -> dict[str, int]:
+    """Only a counter reported on every attempt has a known total."""
+    if prior is None:
+        return current
+    return {key: prior[key] + current[key] for key in prior.keys() & current.keys()}
+
+
 class Client:
     def __init__(
         self,
@@ -101,63 +108,63 @@ class Client:
         route: Route,
         request: Request,
         timeout: float,
-        prior: list[dict[str, int]],
     ) -> Completion:
         if self._transport is not None:
             await request.check_access()
             self._check_open()
-            reply = await self._transport.complete(route, request, timeout)
+            try:
+                reply = await self._transport.complete(route, request, timeout)
+            except InferenceError as exc:
+                self.usage.update(exc.usage)
+                raise
             self.usage.update(reply.usage)
             if any(not request.allows_call(c.name) for c in reply.calls):
-                raise InferenceError("invalid_tool_calls")
+                raise InferenceError("invalid_tool_calls", usage=reply.usage)
             return reply
         endpoint = self._endpoint(name, route, timeout)
         try:
-            reply = await endpoint.complete(request)
-        except Exception:
-            if endpoint.usage:
-                prior.append(endpoint.usage)
-            raise
+            return await endpoint.complete(request)
         finally:
             self.usage.update(endpoint.usage)
-        if not prior:
-            return reply
-        # Report only counters known for every billed attempt of this request.
-        charges = [*prior, reply.usage]
-        totals = {
-            key: sum(cost[key] for cost in charges)
-            for key in reply.usage
-            if all(key in cost for cost in prior)
-        }
-        return replace(reply, usage=totals)
 
     async def complete(self, request: Request, *, route: str = "default") -> Completion:
         from anyio import fail_after
 
         target = self._route(route, request)
         deadline = time.monotonic() + self._timeout
-        prior: list[dict[str, int]] = []
+        prior: dict[str, int] | None = None
         for attempt in range(self._retries + 1):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise InferenceError("timeout")
+                raise InferenceError("timeout", usage=prior)
             try:
                 # Access checks can belong to the calling task's transaction.
                 with fail_after(remaining):
-                    return await self._request(route, target, request, remaining, prior)
+                    reply = await self._request(route, target, request, remaining)
+                if prior is None:
+                    return reply
+                return replace(reply, usage=_combined(prior, reply.usage))
             except Exception as exc:  # noqa: BLE001 - normalize vendor and custom transport errors
-                await self._retry(exc, attempt, deadline)
+                counts = exc.usage if isinstance(exc, InferenceError) else {}
+                prior = _combined(prior, counts)
+                await self._retry(exc, attempt, deadline, usage=prior)
         raise InferenceError("unavailable")
 
     async def _retry(
-        self, exc: Exception, attempt: int, deadline: float, *, published: bool = False
+        self,
+        exc: Exception,
+        attempt: int,
+        deadline: float,
+        *,
+        usage: dict[str, int],
+        published: bool = False,
     ) -> None:
         kind = classify_llm_error(exc)
         if published or attempt >= self._retries or kind not in TRANSIENT_ERRORS:
-            raise InferenceError(kind) from None
+            raise InferenceError(kind, usage=usage) from None
         delay = max(0.2 * 2**attempt, retry_after_seconds(exc) or 0)
         if delay >= deadline - time.monotonic():
-            raise InferenceError(kind) from None
+            raise InferenceError(kind, usage=usage) from None
         await asyncio.sleep(delay)
 
     async def stream(
@@ -192,4 +199,6 @@ class Client:
                         yield part
             except Exception as exc:  # noqa: BLE001 - normalize vendor and custom transport errors
                 # Even a usage-only chunk is observable. Never replay a partial stream.
-                await self._retry(exc, attempt, deadline, published=published)
+                await self._retry(
+                    exc, attempt, deadline, usage=usage, published=published
+                )

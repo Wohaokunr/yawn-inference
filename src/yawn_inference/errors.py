@@ -6,8 +6,11 @@ import asyncio
 
 
 class InferenceError(Exception):
-    def __init__(self, kind: str) -> None:
+    """A classified failure with known counters for this request only."""
+
+    def __init__(self, kind: str, *, usage: dict[str, int] | None = None) -> None:
         self.kind = kind
+        self.usage = dict(usage or {})
         super().__init__(kind)
 
 

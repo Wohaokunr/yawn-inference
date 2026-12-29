@@ -251,9 +251,14 @@ async def collect_stream(
 ) -> Completion:
     """Deliver previews, close the reader on cancellation and commit only a complete stream."""
     collector = StreamCollector()
-    async with aclosing(stream):
-        async for part in stream:
-            collector.feed(part)
-            if on_text is not None and part.text:
-                await on_text(part.text)
-    return collector.result()
+    try:
+        async with aclosing(stream):
+            async for part in stream:
+                collector.feed(part)
+                if on_text is not None and part.text:
+                    await on_text(part.text)
+        return collector.result()
+    except InferenceError as exc:
+        if exc.usage or not collector._usage:
+            raise
+        raise InferenceError(exc.kind, usage=collector._usage) from None

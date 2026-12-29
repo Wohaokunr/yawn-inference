@@ -16,7 +16,7 @@ from .model import Completion, Delta, Invocation, Request
 from .usage import usage_tokens
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
+    from collections.abc import AsyncGenerator, Awaitable, Callable
 
     from .clients import ClientPool
 
@@ -256,6 +256,7 @@ class Endpoint:
         fragments: list[str] = []
         names: dict[int, str] = {}
         rejected = False
+        terminal = None
         stream = await self._send(request, route, stream=True)
         try:
             async for part in response_deltas(
@@ -283,14 +284,21 @@ class Endpoint:
                         fragments.append(part.text)
                         continue
                 if part.finish and self._native:
-                    _check_finish(part.finish)
-                    if structured and part.finish == "stop":
-                        text = "".join(fragments)
-                        _validate_object(text)
-                        yield Delta(text=text)
+                    # Native validation may fail. Drain any trailing usage first.
+                    terminal = part
+                    continue
                 yield part
             if rejected:
                 raise InferenceError("invalid_tool_calls")
+            if terminal and terminal.finish:
+                _check_finish(terminal.finish)
+                if structured and terminal.finish == "stop":
+                    text = "".join(fragments)
+                    _validate_object(text)
+                    yield Delta(text=text)
+                yield terminal
+        except InferenceError as exc:
+            raise InferenceError(exc.kind, usage=self.usage) from None
         finally:
             with CancelScope(shield=True):
                 await stream.close()
@@ -298,11 +306,19 @@ class Endpoint:
     async def complete(
         self, request: Request, *, route: str = "completion"
     ) -> Completion:
+        raw = await self._send(request, route, stream=False)
+        self.usage = usage_tokens(raw)
+        try:
+            self.result = self._decode(request, raw)
+        except InferenceError as exc:
+            raise InferenceError(exc.kind, usage=self.usage) from None
+        self.response = raw
+        return self.result
+
+    def _decode(self, request: Request, raw: Any) -> Completion:
         from .openai import ChatReplay, response_completion
 
-        raw = await self._send(request, route, stream=False)
         replay = self._native and bool(request.tools)
-        self.usage = usage_tokens(raw)
         if self.responses:
             result = response_completion(
                 raw, self.usage, scope=self._scope, replay_text=replay
@@ -330,8 +346,6 @@ class Endpoint:
             _check_finish(result.finish)
             if result.finish == "stop" and not result.calls and _json_mode(request):
                 _validate_object(result.text)
-        self.response = raw
-        self.result = result
         return result
 
 
@@ -400,7 +414,7 @@ async def response_deltas(
     idle_timeout: float,
     scope: str = "",
     replay: bool = False,
-) -> AsyncIterator[Delta]:
+) -> AsyncGenerator[Delta, None]:
     from .openai import ChatReplay, response_completion
 
     source = stream.__aiter__()
