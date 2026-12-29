@@ -102,7 +102,7 @@ class Client:
             self._check_open()
             reply = await self._transport.complete(route, request, timeout)
             self.usage.update(reply.usage)
-            if reply.calls and not request.allows_calls:
+            if any(not request.allows_call(c.name) for c in reply.calls):
                 raise InferenceError("invalid_tool_calls")
             return reply
         endpoint = self._endpoint(name, route, timeout)
@@ -112,6 +112,8 @@ class Client:
             self.usage.update(endpoint.usage)
 
     async def complete(self, request: Request, *, route: str = "default") -> Completion:
+        from anyio import fail_after
+
         target = self._route(route, request)
         deadline = time.monotonic() + self._timeout
         for attempt in range(self._retries + 1):
@@ -119,10 +121,9 @@ class Client:
             if remaining <= 0:
                 raise InferenceError("timeout")
             try:
-                return await asyncio.wait_for(
-                    self._request(route, target, request, remaining),
-                    remaining,
-                )
+                # Access checks can belong to the calling task's transaction.
+                with fail_after(remaining):
+                    return await self._request(route, target, request, remaining)
             except Exception as exc:  # noqa: BLE001 - normalize vendor and custom transport errors
                 await self._retry(exc, attempt, deadline)
         raise InferenceError("unavailable")
@@ -141,6 +142,8 @@ class Client:
     async def stream(
         self, request: Request, *, route: str = "default"
     ) -> AsyncGenerator[Delta, None]:
+        from anyio import fail_after
+
         target = self._route(route, request)
         if self._transport is not None:
             raise InferenceError("unsupported_stream")
@@ -156,9 +159,8 @@ class Client:
                 async with aclosing(endpoint.stream(request)) as reader:
                     while True:
                         try:
-                            part = await asyncio.wait_for(
-                                reader.__anext__(), max(0, deadline - time.monotonic())
-                            )
+                            with fail_after(deadline - time.monotonic()):
+                                part = await anext(reader)
                         except StopAsyncIteration:
                             return
                         # Each chunk reports a snapshot, not an incremental charge.

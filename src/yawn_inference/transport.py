@@ -249,9 +249,13 @@ class Endpoint:
         self, request: Request, *, route: str = "completion"
     ) -> AsyncGenerator[Delta, None]:
         """The timeout bounds stream acquisition and each idle interval."""
+        from anyio import CancelScope
+
         started = time.monotonic()
         structured = self._native and _json_mode(request)
         fragments: list[str] = []
+        names: dict[int, str] = {}
+        rejected = False
         stream = await self._send(request, route, stream=True)
         try:
             async for part in response_deltas(
@@ -262,8 +266,16 @@ class Endpoint:
                 replay=self._native and bool(request.tools),
             ):
                 self.usage.update(part.usage)
-                if part.index is not None and not request.allows_calls:
-                    raise InferenceError("invalid_tool_calls")
+                if part.index is not None:
+                    if not request.allows_calls:
+                        rejected = True
+                    elif isinstance(request.tool_choice, dict):
+                        names[part.index] = names.get(part.index, "") + part.name
+                if part.finish in {"stop", "tool_calls"} and names:
+                    rejected = any(not request.allows_call(n) for n in names.values())
+                # Chat may bill in a final usage-only chunk after finish_reason.
+                if rejected and not part.usage:
+                    continue
                 if part.text:
                     if self.first_text_seconds is None and part.text.strip():
                         self.first_text_seconds = time.monotonic() - started
@@ -277,8 +289,11 @@ class Endpoint:
                         _validate_object(text)
                         yield Delta(text=text)
                 yield part
+            if rejected:
+                raise InferenceError("invalid_tool_calls")
         finally:
-            await stream.close()
+            with CancelScope(shield=True):
+                await stream.close()
 
     async def complete(
         self, request: Request, *, route: str = "completion"
@@ -306,7 +321,7 @@ class Endpoint:
                 result = replace(
                     result, continuation=ChatReplay(self._scope, reasoning)
                 )
-        if result.calls and not request.allows_calls:
+        if any(not request.allows_call(c.name) for c in result.calls):
             raise InferenceError("invalid_tool_calls")
         if self._native:
             _check_finish(result.finish)

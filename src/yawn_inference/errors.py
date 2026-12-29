@@ -30,7 +30,7 @@ def classify_llm_error(exc: BaseException) -> str:
 
     if isinstance(exc, InferenceError):
         return exc.kind
-    if isinstance(exc, asyncio.TimeoutError):
+    if isinstance(exc, (TimeoutError, asyncio.TimeoutError)):
         return "timeout"
     from openai import APIConnectionError, APITimeoutError
 

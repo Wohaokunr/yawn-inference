@@ -17,6 +17,56 @@ from yawn_inference import (
 
 
 class Tests(unittest.IsolatedAsyncioTestCase):
+    async def test_client_guard_uses_owner_and_rechecks_after_retry(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, patch
+
+        owner = asyncio.current_task()
+        send = AsyncMock(side_effect=InferenceError("server"))
+
+        async def current():
+            self.assertIs(asyncio.current_task(), owner)
+            return not send.await_count
+
+        async with Client(
+            {"default": Route("m", "https://example.invalid", "k")},
+            transport=SimpleNamespace(complete=send),
+            retries=1,
+        ) as client:
+            with (
+                patch("yawn_inference.client.asyncio.sleep", new_callable=AsyncMock),
+                self.assertRaisesRegex(InferenceError, "revoked"),
+            ):
+                await client.complete(Request((), current=current))
+        send.assert_awaited_once()
+
+    async def test_named_choice_rejects_other_calls_even_after_fallback(self):
+        from types import SimpleNamespace as NS
+        from unittest.mock import AsyncMock
+
+        tools = tuple(
+            {"type": "function", "function": {"name": name}}
+            for name in ("finish", "write")
+        )
+        request = Request((), tools, tool_choice=tools[0])
+        call = NS(id="w", function=NS(name="write", arguments="{}"))
+        choice = NS(message=NS(tool_calls=[call]), finish_reason="tool_calls")
+        raw = NS(choices=[choice], usage={"total_tokens": 8})
+        create = AsyncMock(side_effect=[Exception("unsupported tool_choice"), raw])
+        endpoint = Endpoint(NS(chat=NS(completions=NS(create=create))), "m", 1)
+        with self.assertRaisesRegex(InferenceError, "invalid_tool_calls"):
+            await endpoint.complete(request)
+        self.assertEqual(endpoint.usage, raw.usage)
+        self.assertEqual(create.await_args.kwargs["tools"], [tools[0]])
+        reply = Completion(calls=(Invocation("w", "write", "{}"),), usage=raw.usage)
+        async with Client(
+            {"default": Route("m", "https://example.invalid", "k")},
+            transport=NS(complete=AsyncMock(return_value=reply)),
+        ) as client:
+            with self.assertRaisesRegex(InferenceError, "invalid_tool_calls"):
+                await client.complete(request)
+            self.assertEqual(client.usage, raw.usage)
+
     async def test_custom_transport_cannot_bypass_disabled_tools(self):
         from types import SimpleNamespace
         from unittest.mock import AsyncMock

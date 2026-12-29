@@ -17,6 +17,78 @@ from yawn_inference import (
 
 
 class StreamTests(unittest.IsolatedAsyncioTestCase):
+    async def test_stream_total_deadline_closes_reader_during_idle_wait(self):
+        import asyncio
+
+        class Stream:
+            closed = False
+
+            async def __aiter__(self):
+                yield SimpleNamespace(choices=[], usage={"total_tokens": 4})
+                await asyncio.Event().wait()
+
+            async def close(self):
+                await asyncio.sleep(0)
+                self.closed = True
+
+        source = Stream()
+        async with Client(
+            {"default": Route("m", "https://example.invalid", "k")}, timeout=0.05
+        ) as client:
+            with (
+                patch.object(client, "_client", return_value=None),
+                patch(
+                    "yawn_inference.transport.request_completion", return_value=source
+                ),
+                self.assertRaisesRegex(InferenceError, "timeout"),
+            ):
+                await collect_stream(client.stream(Request(())))
+            self.assertTrue(source.closed)
+            self.assertEqual(client.usage, {"total_tokens": 4})
+
+    async def test_guarded_stream_checks_fragmented_choice_and_final_usage(self):
+        import asyncio
+        from types import SimpleNamespace as NS
+
+        owner = asyncio.current_task()
+
+        async def current():
+            return asyncio.current_task() is owner
+
+        class Stream:
+            close = AsyncMock()
+
+            async def __aiter__(self):
+                for piece in ("fin", "ish"):
+                    call = NS(index=0, id="c", function=NS(name=piece, arguments=""))
+                    yield NS(choices=[NS(delta=NS(tool_calls=[call]))])
+                yield NS(choices=[NS(delta=NS(), finish_reason="tool_calls")])
+                yield NS(choices=[], usage={"total_tokens": 6})
+
+        tools = tuple(
+            {"type": "function", "function": {"name": name}}
+            for name in ("finish", "read")
+        )
+        async with Client(
+            {"default": Route("m", "https://example.invalid", "k")}
+        ) as client:
+            with (
+                patch.object(client, "_client", return_value=None),
+                patch(
+                    "yawn_inference.transport.request_completion", return_value=Stream()
+                ),
+            ):
+                allowed = Request((), tools, tool_choice=tools[0], current=current)
+                result = await collect_stream(client.stream(allowed))
+                self.assertEqual(result.calls[0].name, "finish")
+                for choice in (tools[1], "none"):
+                    with self.assertRaisesRegex(InferenceError, "invalid_tool_calls"):
+                        await collect_stream(
+                            client.stream(Request((), tools, tool_choice=choice))
+                        )
+                self.assertEqual(client.usage["total_tokens"], 18)
+                self.assertEqual(Stream.close.await_count, 3)
+
     async def test_responses_terminal_event_matches_nonstreaming_completion(self):
         from yawn_inference.openai import response_completion
 

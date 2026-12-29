@@ -51,6 +51,17 @@ class Request:
     def allows_calls(self) -> bool:
         return bool(self.tools) and self.tool_choice != "none"
 
+    def allows_call(self, name: str) -> bool:
+        """A provider may ignore a named choice, even after a tools-only retry."""
+        if not self.allows_calls:
+            return False
+        if isinstance(self.tool_choice, dict):
+            target = (self.tool_choice.get("function") or {}).get("name")
+            return target == name and any(
+                (tool.get("function") or {}).get("name") == name for tool in self.tools
+            )
+        return True
+
     async def check_access(
         self, endpoint: Callable[[], Awaitable[bool]] | None = None
     ) -> None:
