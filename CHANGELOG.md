@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.12 — local candidate
+
+Align streaming retries with completion accounting. Request totals include only counters reported on every attempt. Client totals retain every reported charge, including failed attempts, without counting repeated snapshots twice. An attempt with unknown usage can now make a retried stream ineligible for a token-capped agent run.
+
 ## 0.1.11 — local candidate
 
 Expose Request.on_attempt at the authorized custom transport and SDK entry points, including explicit retries and tool choice fallbacks. Keep usage counters independent of attempt counts.
