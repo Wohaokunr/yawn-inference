@@ -14,6 +14,7 @@ from .model import (
     assistant_payload,
     collect_stream,
 )
+from .queue import RequestQueue
 from .transport import (
     Endpoint,
     message_result,
@@ -34,6 +35,7 @@ __all__ = [
     "ModelCapabilities",
     "ProviderUnavailableError",
     "Request",
+    "RequestQueue",
     "Route",
     "StreamCollector",
     "Transport",
