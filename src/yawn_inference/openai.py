@@ -8,10 +8,7 @@ import json
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from openai.types.chat import ChatCompletionMessage
-from pydantic import PrivateAttr
-
-from .model import Completion, Invocation, assistant_payload
+from .model import Completion, Invocation
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -31,10 +28,6 @@ class _ResponseReplay:
     output: list[dict[str, Any]]
 
 
-class _ResponseMessage(ChatCompletionMessage):
-    _replay: _ResponseReplay | None = PrivateAttr(default=None)
-
-
 class _AssistantTurn(dict[str, Any]):
     """回放项不属于消息字段，不能进聊天存储、Trace 或另一种协议。"""
 
@@ -50,8 +43,6 @@ def assistant_turn(
         turn = _AssistantTurn(payload)
         turn.reasoning = message
         return turn
-    if isinstance(message, _ResponseMessage):
-        message = message._replay
     if isinstance(message, _ResponseReplay):
         turn = _AssistantTurn(payload)
         turn.output = message.output
@@ -250,18 +241,6 @@ def response_completion(
             [i.model_dump(mode="json", exclude_none=True) for i in response.output],
         )
     return Completion("".join(texts), tuple(calls), finish, usage, replay)
-
-
-def response_message(value: Completion) -> ChatCompletionMessage:
-    """Build an SDK message only for callers that explicitly consume Chat messages."""
-    message = _ResponseMessage.model_validate(
-        assistant_payload(
-            value.text, ((c.id, c.name, c.arguments) for c in value.calls)
-        )
-    )
-    if isinstance(value.continuation, _ResponseReplay):
-        message._replay = value.continuation
-    return message
 
 
 def _in_range(value: object, upper: int) -> bool:

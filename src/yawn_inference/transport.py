@@ -117,16 +117,6 @@ class Endpoint:
     def _native(self) -> bool:
         return self.capabilities.protocol == "deepseek"
 
-    def chat_message(self) -> Any:
-        """Project the last result to the Chat SDK interface on demand."""
-        if self.result is None:
-            return None
-        if not self.responses:
-            return self.response.choices[0].message
-        from .openai import response_message
-
-        return response_message(self.result)
-
     def observation(self) -> tuple[dict[str, Any], Any]:
         """Expose public turns and usage, never replay state or reasoning text."""
         params = dict(self.params)
