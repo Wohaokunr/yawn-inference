@@ -50,6 +50,8 @@ Use `await endpoint.decide(request, questions)` for named decisions. It shares a
 
 When a compatible provider rejects a tool choice, the endpoint can retry once with the restricted tool list within the original deadline. A token budget prevents this implicit retry. Passing `pool=pool` remembers the rejection for that provider, URL, credential, model and protocol until the pool closes. Requests without tools or with `tool_choice="none"` reject unsolicited calls. An async `current` callback on a Request or Endpoint must return True before each dispatch. Guarded requests use an SDK client view with retries disabled. Client checks access before every custom transport attempt. A custom transport that queues or retries internally must also await `request.check_access()` before sending. The calling application owns the lifetime of borrowed connections.
 
+For this protocol fallback, `on_attempt` observes both sends. The endpoint reports usage from the accepted protocol response. Check provider records for any separate charge on the rejected request.
+
 ## Local build
 
 Python 3.10 or newer is required. This is an unpublished candidate. Build with `uv build`, install the wheel in a clean virtual environment, and run `python -I examples/offline.py`. Tests use the standard library and offline fixtures.
