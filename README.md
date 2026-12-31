@@ -1,5 +1,7 @@
 # yawn-inference
 
+[Release files](https://github.com/Wohaokunr/yawn-inference/releases/tag/v0.1.14)
+
 Asynchronous model routing, streaming and provider transports.
 
 Choose a Route explicitly. Each Client owns its own connections, credentials, retry budget and token counters. Client.complete requests a single answer. Client.stream can retry a transient failure up to the first event. A published stream is never restarted. Use StreamCollector to combine interleaved arguments before consuming calls. DeepSeek media support is in yawn_inference.deepseek. The SDK never executes a requested tool.
@@ -54,7 +56,7 @@ For this protocol fallback, `on_attempt` observes both sends. The endpoint repor
 
 ## Local build
 
-Python 3.10 or newer is required. This is an unpublished candidate. Build with `uv build`, install the wheel in a clean virtual environment, and run `python -I examples/offline.py`. Tests use the standard library and offline fixtures.
+Python 3.10 or newer is required. Build with `uv build`, install the wheel in a clean virtual environment, and run `python -I examples/offline.py`. Tests use the standard library and offline fixtures.
 
 ## Example
 
