@@ -6,10 +6,20 @@ from __future__ import annotations
 def combine_usage(
     prior: dict[str, int] | None, current: dict[str, int]
 ) -> dict[str, int]:
-    """Sum normalized counters known across attempts. None starts a new tally."""
+    """Sum exact counters and retain a lower bound if any attempt lacks a total."""
     if prior is None:
         return current.copy()
-    return {key: count + current[key] for key, count in prior.items() if key in current}
+    exact = {
+        key: count + current[key] for key, count in prior.items() if key in current
+    }
+    if "total_tokens" not in exact:
+        reported = sum(
+            part.get("total_tokens", part.get("reported_tokens", 0))
+            for part in (prior, current)
+        )
+        if reported:
+            exact["reported_tokens"] = reported
+    return exact
 
 
 def _usage_value(value: object, name: str, alternate: str = "") -> object:

@@ -84,9 +84,12 @@ class RequestUsageTests(unittest.IsolatedAsyncioTestCase):
         first.clear()
         self.assertEqual(usage, {"total_tokens": 4, "prompt_tokens": 3})
         usage = combine_usage(usage, {"prompt_tokens": 0})
-        self.assertEqual(usage, {"prompt_tokens": 3})
-        self.assertEqual(combine_usage(usage, {"total_tokens": 6}), {})
-        self.assertEqual(combine_usage({}, {"total_tokens": 2}), {})
+        self.assertEqual(usage, {"prompt_tokens": 3, "reported_tokens": 4})
+        later = combine_usage(usage, {"total_tokens": 6})
+        self.assertEqual(later, {"reported_tokens": 10})
+        self.assertEqual(combine_usage(later, {}), later)
+        self.assertEqual(combine_usage({}, {"total_tokens": 2}), {"reported_tokens": 2})
+        self.assertEqual(combine_usage({}, {}), {})
 
     async def test_retry_success_cannot_turn_unreported_usage_into_zero(self):
         class Transport:
@@ -105,7 +108,7 @@ class RequestUsageTests(unittest.IsolatedAsyncioTestCase):
             with patch("yawn_inference.client.asyncio.sleep", new_callable=AsyncMock):
                 reply = await client.complete(Request(()))
             self.assertEqual(reply.text, "ok")
-            self.assertEqual(reply.usage, {})
+            self.assertEqual(reply.usage, {"reported_tokens": 5})
             self.assertEqual(client.usage, {"total_tokens": 5})
 
     async def test_failed_request_reports_only_counters_known_across_attempts(self):
@@ -128,7 +131,10 @@ class RequestUsageTests(unittest.IsolatedAsyncioTestCase):
                     ],
                 ),
             ):
-                for usage in ({"total_tokens": 11}, {"prompt_tokens": 5}):
+                for usage in (
+                    {"total_tokens": 11},
+                    {"prompt_tokens": 5, "reported_tokens": 5},
+                ):
                     with self.assertRaisesRegex(InferenceError, "server") as error:
                         await client.complete(Request(()))
                     self.assertEqual(error.exception.usage, usage)
@@ -206,10 +212,48 @@ class RequestUsageTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(reply.usage, {"total_tokens": 7})
                 with self.assertRaisesRegex(InferenceError, "server") as error:
                     await collect_stream(client.stream(Request(())))
-                self.assertEqual(error.exception.usage, {"prompt_tokens": 4})
+                self.assertEqual(
+                    error.exception.usage, {"prompt_tokens": 4, "reported_tokens": 2}
+                )
                 self.assertEqual(client.usage, {"total_tokens": 9, "prompt_tokens": 5})
                 failed.close.assert_awaited_once()
                 success.close.assert_awaited_once()
+
+    async def test_stream_retry_without_a_final_charge_preserves_the_lower_bound(self):
+        class Stream:
+            def __init__(self, snapshots):
+                self.snapshots = snapshots
+                self.close = AsyncMock()
+
+            async def __aiter__(self):
+                choice = SimpleNamespace(
+                    delta=SimpleNamespace(content="ok"), finish_reason="stop"
+                )
+                yield SimpleNamespace(choices=[choice])
+                for usage in self.snapshots:
+                    yield SimpleNamespace(choices=[], usage=usage)
+
+        billed = InferenceError("server", usage={"total_tokens": 3})
+        route = Route("m", "https://example.invalid", "k")
+        async with Client({"default": route}, retries=1) as client:
+            with (
+                patch.object(client, "_client", return_value=None),
+                patch("yawn_inference.client.asyncio.sleep", new_callable=AsyncMock),
+                patch(
+                    "yawn_inference.transport.request_completion",
+                    side_effect=[
+                        billed,
+                        Stream([]),
+                        billed,
+                        Stream([{"prompt_tokens": 2}, {"total_tokens": 5}]),
+                    ],
+                ),
+            ):
+                partial = await collect_stream(client.stream(Request(())))
+                exact = await collect_stream(client.stream(Request(())))
+            self.assertEqual(partial.usage, {"reported_tokens": 3})
+            self.assertEqual(exact.usage, {"total_tokens": 8})
+            self.assertEqual(client.usage["total_tokens"], 11)
 
     async def test_cancel_during_stream_retry_keeps_reported_charge(self):
         route = Route("m", "https://example.invalid", "k")

@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 from .clients import ClientPool
 from .errors import InferenceError, classify_llm_error
+from .model import Delta
 from .retry import TRANSIENT_ERRORS, retry_after_seconds
 from .transport import Endpoint
 from .usage import combine_usage
@@ -21,7 +22,7 @@ if TYPE_CHECKING:
 
     from typing_extensions import Self
 
-    from .model import Completion, Delta, Request, Route
+    from .model import Completion, Request, Route
 
 
 class Transport(Protocol):
@@ -209,6 +210,13 @@ class Client:
                             with fail_after(deadline - time.monotonic()):
                                 part = await anext(reader)
                         except StopAsyncIteration:
+                            # A successful retry may never emit a usage event.
+                            if (
+                                prior
+                                and not usage
+                                and (partial := combine_usage(prior, {}))
+                            ):
+                                yield Delta(usage=partial)
                             return
                         if part.usage:
                             record(part.usage)

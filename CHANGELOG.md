@@ -2,6 +2,7 @@
 
 ## 0.1.14 — local candidate
 
+- Keep the known subtotal in `reported_tokens` when retries lack a complete total. This also applies to stream collection, classified failures and `combine_usage`.
 - Reject conflicting output limits in `extra_body` during protocol encoding and disable uncounted SDK retries for observed requests.
 - Wait for both stream and pool cleanup under repeated cancellation. Shutdown can take as long as the underlying close operations.
 

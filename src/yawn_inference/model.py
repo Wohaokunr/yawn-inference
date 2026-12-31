@@ -240,6 +240,9 @@ class StreamCollector:
                 call.arguments.append(delta.arguments)
         if delta.continuation is not None:
             self._continuation = delta.continuation
+        if "total_tokens" in delta.usage:
+            # The terminal snapshot can supersede a partial retry tally.
+            self._usage.pop("reported_tokens", None)
         self._usage.update(delta.usage)
         if delta.finish is not None:
             self._finish = delta.finish

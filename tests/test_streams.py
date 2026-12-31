@@ -251,7 +251,9 @@ class StreamTests(unittest.IsolatedAsyncioTestCase):
         ):
             result = await collect_stream(client.stream(Request(())))
             self.assertEqual(result.text, "ok")
-            self.assertEqual(result.usage, {})  # The first attempt was unmetered.
+            self.assertEqual(
+                result.usage, {"reported_tokens": 5}
+            )  # First charge unknown.
             self.assertEqual(client.usage["total_tokens"], 5)
             self.assertTrue(
                 request.call_args.args[1]["stream_options"]["include_usage"]
