@@ -11,6 +11,7 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 from .capabilities import ModelCapabilities, model_capabilities
+from .clients import _finish_close
 from .errors import InferenceError
 from .model import Completion, Delta, Invocation, Request
 from .usage import usage_tokens
@@ -47,18 +48,24 @@ def request_params(
         "temperature",
         "reasoning_effort",
         "response_format",
-        "extra_body",
     ):
         value = getattr(request, key)
         if value is not None:
             params[key] = value
     from .openai import chat_messages, response_args
 
-    if request.thinking is not None:
-        params["extra_body"] = {
-            **(request.extra_body or {}),
-            "thinking": {"type": request.thinking},
-        }
+    if request.extra_body is not None or request.thinking is not None:
+        # The SDK overlays extra_body after encoding the authorized output cap.
+        extra = dict(request.extra_body or {})
+        if request.max_tokens is not None and not {
+            "max_tokens",
+            "max_completion_tokens",
+            "max_output_tokens",
+        }.isdisjoint(extra):
+            raise InferenceError("bad_request")
+        if request.thinking is not None:
+            extra["thinking"] = {"type": request.thinking}
+        params["extra_body"] = extra
     native = capabilities.protocol == "deepseek"
     if native:
         from .deepseek import configure_generation
@@ -165,7 +172,10 @@ class Endpoint:
         client = self.client
         guarded = self.current is not None or request.current is not None
         if (
-            guarded or self.disable_retries or request.token_budget is not None
+            guarded
+            or self.disable_retries
+            or request.on_attempt is not None
+            or request.token_budget is not None
         ) and getattr(client, "max_retries", 0):
             # Hidden SDK retries cannot recheck access. Leave the shared client intact.
             client = client.with_options(max_retries=0)
@@ -263,8 +273,6 @@ class Endpoint:
         self, request: Request, *, route: str = "completion"
     ) -> AsyncGenerator[Delta, None]:
         """The timeout bounds stream acquisition and each idle interval."""
-        from anyio import CancelScope
-
         started = time.monotonic()
         structured = self._native and _json_mode(request)
         fragments: list[str] = []
@@ -315,8 +323,7 @@ class Endpoint:
             self.usage.update(exc.usage)
             raise InferenceError(exc.kind, usage=self.usage) from None
         finally:
-            with CancelScope(shield=True):
-                await stream.close()
+            await _finish_close(stream.close())
 
     async def complete(
         self, request: Request, *, route: str = "completion"

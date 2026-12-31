@@ -5,17 +5,79 @@ from unittest.mock import AsyncMock, patch
 
 from yawn_inference import (
     Client,
+    ClientPool,
     Completion,
     Delta,
+    Endpoint,
     InferenceError,
     Request,
     Route,
     collect_stream,
     combine_usage,
+    request_params,
 )
 
 
 class RequestUsageTests(unittest.IsolatedAsyncioTestCase):
+    def test_extra_body_cannot_override_an_offered_output_cap(self):
+        for name in ("max_tokens", "max_output_tokens", "max_completion_tokens"):
+            extra = {"custom": 1}
+            request = Request((), token_budget=9, input_reserve=4, extra_body=extra)
+            params = request_params("m", request, responses=False, stream=False)
+            extra[name] = 99
+            self.assertEqual(params["max_tokens"], 5)
+            self.assertEqual(params["extra_body"], {"custom": 1})
+            for responses in (False, True):
+                with self.assertRaisesRegex(InferenceError, "bad_request"):
+                    request_params("m", request, responses=responses, stream=True)
+
+    async def test_pool_and_stream_wait_for_close_before_propagating_cancellation(self):
+        class Resource:
+            def __init__(self):
+                self.started = asyncio.Event()
+                self.release = asyncio.Event()
+                self.closed = 0
+
+            async def close(self):
+                self.started.set()
+                await self.release.wait()
+                self.closed += 1
+
+            async def __aiter__(self):
+                yield SimpleNamespace(choices=[], usage={"total_tokens": 1})
+
+        for streaming in (False, True):
+            resource = Resource()
+            if streaming:
+                with patch(
+                    "yawn_inference.transport.request_completion", return_value=resource
+                ):
+                    stream = Endpoint(None, "m", 1).stream(Request(()))
+                    await anext(stream)
+                closing = asyncio.create_task(stream.aclose())
+            else:
+                pool = ClientPool()
+                with patch("yawn_inference.clients.new_client", return_value=resource):
+                    pool.get(
+                        "test",
+                        "https://example.invalid",
+                        "test",
+                        proxy=None,
+                        retry=False,
+                    )
+                closing = asyncio.create_task(pool.close())
+            await asyncio.wait_for(resource.started.wait(), 1)
+            try:
+                for _ in range(2):
+                    closing.cancel()
+                    await asyncio.sleep(0)
+                    self.assertFalse(closing.done())
+            finally:
+                resource.release.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await closing
+            self.assertEqual(resource.closed, 1)
+
     def test_fallback_tally_preserves_zero_and_cannot_restore_unknown_counters(self):
         first = {"total_tokens": 4, "prompt_tokens": 3}
         usage = combine_usage(None, first)
@@ -181,6 +243,7 @@ class RequestUsageTests(unittest.IsolatedAsyncioTestCase):
         route = Route("m", "https://example.invalid", "k")
         for streaming in (False, True):
             async with Client({"default": route}, retries=3) as client:
+                request = Request((), max_tokens=4, token_budget=5)
                 with (
                     patch.object(client, "_client", return_value=None),
                     patch(
@@ -192,7 +255,6 @@ class RequestUsageTests(unittest.IsolatedAsyncioTestCase):
                     ) as send,
                     self.assertRaisesRegex(InferenceError, "budget") as error,
                 ):
-                    request = Request((), max_tokens=4, token_budget=5)
                     if streaming:
                         await collect_stream(client.stream(request))
                     else:

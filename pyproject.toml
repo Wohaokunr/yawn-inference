@@ -4,7 +4,7 @@ build-backend = "uv_build"
 
 [project]
 name = "yawn-inference"
-version = "0.1.13"
+version = "0.1.14"
 description = "Asynchronous model routing, streaming and provider transports"
 license = "Apache-2.0"
 license-files = ["LICENSE"]

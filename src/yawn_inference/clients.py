@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Awaitable
 from hashlib import sha256
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeVar
 from urllib.parse import urlparse
 
 logger = logging.getLogger(__name__)
+T = TypeVar("T")
 
 if TYPE_CHECKING:
     from openai import AsyncOpenAI
@@ -16,6 +18,25 @@ if TYPE_CHECKING:
 
 class ProviderUnavailableError(RuntimeError):
     """已配置提供商但当前安装没有对应的客户端。"""
+
+
+async def _finish_close(closing: Awaitable[T]) -> T:
+    """Join cleanup even under repeated task cancellation or an outer timeout."""
+    from anyio import CancelScope
+
+    task = asyncio.ensure_future(closing)
+    cancelled = None
+    try:
+        with CancelScope(shield=True):
+            while not task.done():
+                try:
+                    await asyncio.shield(task)
+                except asyncio.CancelledError as exc:
+                    cancelled = exc
+        return task.result()
+    finally:
+        if cancelled:
+            raise cancelled
 
 
 def new_client(
@@ -78,8 +99,12 @@ class ClientPool:
         active = tuple(self._pool.values())
         self._pool.clear()
         self.unsupported_choices.clear()
-        results = await asyncio.gather(
-            *(client.close() for client in active), return_exceptions=True
+        if not active:
+            return
+        results = await _finish_close(
+            asyncio.gather(
+                *(client.close() for client in active), return_exceptions=True
+            )
         )
         if failed := sum(isinstance(item, BaseException) for item in results):
             logger.warning("有 %s 个模型连接未能正常关闭", failed)

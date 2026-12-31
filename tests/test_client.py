@@ -224,11 +224,21 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         single = SimpleNamespace(decisions=SimpleNamespace(create=create))
         client = SimpleNamespace(max_retries=2, with_options=Mock(return_value=single))
         questions = [{"name": "ok", "type": "predicate", "instructions": "OK?"}]
-        for explicit in (False, True):
+        for explicit, guarded, counted in (
+            (False, True, False),
+            (True, False, False),
+            (False, False, True),
+        ):
+            client.with_options.reset_mock()
             endpoint = Endpoint(client, "m", 1, disable_retries=explicit)
-            guard = None if explicit else AsyncMock(return_value=True)
-            request = Request(({"role": "user", "content": "ok"},), current=guard)
+            guard = AsyncMock(return_value=True) if guarded else None
+            attempt = Mock() if counted else None
+            request = Request(
+                ({"role": "user", "content": "ok"},), current=guard, on_attempt=attempt
+            )
             self.assertIsNone(await endpoint.decide(request, questions))
+            if attempt:
+                attempt.assert_called_once_with()
             client.with_options.assert_called_with(max_retries=0)
             self.assertEqual(client.max_retries, 2)
             self.assertEqual(endpoint.usage["total_tokens"], 8)

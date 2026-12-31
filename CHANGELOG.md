@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.14 — local candidate
+
+- Reject conflicting output limits in `extra_body` during protocol encoding and disable uncounted SDK retries for observed requests.
+- Wait for both stream and pool cleanup under repeated cancellation. Shutdown can take as long as the underlying close operations.
+
 ## 0.1.13 — local candidate
 
 Add keyword-only Request.token_budget and input_reserve. Before repeating an unpublished request, deduct known charges and reserve the prompt again. Stop on missing usage or an exhausted offer. Keep the original charge when authorization expires before a retry. Suppress nested SDK retries and implicit tool-choice fallback under a token cap.
