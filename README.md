@@ -1,6 +1,6 @@
 # yawn-inference
 
-[0.1.14 release files](https://github.com/Wohaokunr/yawn-inference/releases/tag/v0.1.14)
+[0.1.15 release files](https://github.com/Wohaokunr/yawn-inference/releases/tag/v0.1.15)
 
 Asynchronous model routing, streaming and provider transports.
 

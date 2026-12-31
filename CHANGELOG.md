@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.15 — local candidate
+## [0.1.15](https://github.com/Wohaokunr/yawn-inference/releases/tag/v0.1.15)
 
 - Preserve exact earlier charges when authorization fails before the next transport attempt. A local timeout no longer triggers transport retries or erases known input and output counters.
 
