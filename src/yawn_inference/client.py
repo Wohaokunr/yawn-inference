@@ -7,7 +7,7 @@ import math
 import time
 from collections import Counter
 from contextlib import aclosing
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Protocol
 
 from .clients import ClientPool
@@ -18,7 +18,7 @@ from .transport import Endpoint
 from .usage import combine_usage
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Mapping
+    from collections.abc import AsyncGenerator, Callable, Mapping
 
     from typing_extensions import Self
 
@@ -29,6 +29,19 @@ class Transport(Protocol):
     async def complete(
         self, route: Route, request: Request, timeout: float
     ) -> Completion: ...
+
+
+@dataclass(slots=True)
+class _Dispatch:
+    """One authorized transport boundary, independent of the outcome category."""
+
+    notify: Callable[[], None] | None
+    sent: bool = False
+
+    def __call__(self) -> None:
+        if self.notify is not None:
+            self.notify()
+        self.sent = True
 
 
 class Client:
@@ -134,17 +147,25 @@ class Client:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise InferenceError("timeout", usage=prior)
+            dispatch = _Dispatch(request.on_attempt)
             try:
                 # Access checks can belong to the calling task's transaction.
                 with fail_after(remaining):
-                    reply = await self._request(route, target, request, remaining)
+                    reply = await self._request(
+                        route, target, replace(request, on_attempt=dispatch), remaining
+                    )
                 if prior is None:
                     return reply
                 return replace(reply, usage=combine_usage(prior, reply.usage))
             except Exception as exc:  # noqa: BLE001 - normalize vendor and custom transport errors
                 counts = exc.usage if isinstance(exc, InferenceError) else {}
                 request, prior = await self._retry(
-                    request, exc, attempt, deadline, prior, counts
+                    request,
+                    exc,
+                    attempt,
+                    deadline,
+                    prior,
+                    counts if dispatch.sent else None,
                 )
         raise InferenceError("unavailable")
 
@@ -155,12 +176,14 @@ class Client:
         attempt: int,
         deadline: float,
         prior: dict[str, int] | None,
-        charge: dict[str, int],
+        charge: dict[str, int] | None,
         *,
         published: bool = False,
     ) -> tuple[Request, dict[str, int]]:
         kind = classify_llm_error(exc)
-        if kind in {"revoked", "closed"} and not charge:
+        # A failed check is not another unmetered request. Only a dispatched
+        # attempt may invalidate an exact total or trigger a transport retry.
+        if charge is None:
             raise InferenceError(kind, usage=prior) from None
         usage = combine_usage(prior, charge)
         if published or attempt >= self._retries or kind not in TRANSIENT_ERRORS:
@@ -202,9 +225,11 @@ class Client:
             if remaining <= 0:
                 raise InferenceError("timeout", usage=prior)
             usage.clear()
+            dispatch = _Dispatch(request.on_attempt)
             try:
                 endpoint = self._endpoint(route, target, remaining)
-                async with aclosing(endpoint.stream(request)) as reader:
+                outbound = replace(request, on_attempt=dispatch)
+                async with aclosing(endpoint.stream(outbound)) as reader:
                     while True:
                         try:
                             with fail_after(deadline - time.monotonic()):
@@ -225,9 +250,15 @@ class Client:
                         published = True
                         yield part
             except Exception as exc:  # noqa: BLE001 - normalize vendor and custom transport errors
-                if isinstance(exc, InferenceError):
+                if dispatch.sent and isinstance(exc, InferenceError):
                     record(exc.usage)
                 # Even a usage-only chunk is observable. Never replay a partial stream.
                 request, prior = await self._retry(
-                    request, exc, attempt, deadline, prior, usage, published=published
+                    request,
+                    exc,
+                    attempt,
+                    deadline,
+                    prior,
+                    usage if dispatch.sent else None,
+                    published=published,
                 )

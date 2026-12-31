@@ -327,6 +327,39 @@ class RequestUsageTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(error.exception.usage, {"total_tokens": 7})
             Transport.complete.assert_awaited_once()
 
+    async def test_retry_guard_timeout_preserves_exact_prior_usage(self):
+        billed = {"total_tokens": 3, "prompt_tokens": 2, "completion_tokens": 1}
+        route = Route("m", "https://example.invalid", "k")
+        for mode in ("custom", "sdk", "stream"):
+
+            class Transport:
+                complete = AsyncMock(side_effect=InferenceError("server", usage=billed))
+
+            transport = Transport() if mode == "custom" else None
+            current = AsyncMock(side_effect=[True, asyncio.TimeoutError, True])
+            request = Request((), token_budget=10, current=current)
+            async with Client(
+                {"default": route}, transport=transport, retries=2
+            ) as client:
+                with (
+                    patch.object(client, "_client", return_value=None),
+                    patch(
+                        "yawn_inference.client.asyncio.sleep", new_callable=AsyncMock
+                    ),
+                    patch(
+                        "yawn_inference.transport.request_completion",
+                        Transport.complete,
+                    ),
+                    self.assertRaisesRegex(InferenceError, "timeout") as error,
+                ):
+                    if mode == "stream":
+                        await collect_stream(client.stream(request))
+                    else:
+                        await client.complete(request)
+                Transport.complete.assert_awaited_once()
+                self.assertEqual(error.exception.usage, billed)
+                self.assertEqual(client.usage, billed)
+
     async def test_rejected_retry_keeps_prior_charge(self):
         class Transport:
             complete = AsyncMock(

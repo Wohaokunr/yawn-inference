@@ -1,6 +1,6 @@
 # yawn-inference
 
-[Release files](https://github.com/Wohaokunr/yawn-inference/releases/tag/v0.1.14)
+[0.1.14 release files](https://github.com/Wohaokunr/yawn-inference/releases/tag/v0.1.14)
 
 Asynchronous model routing, streaming and provider transports.
 
@@ -9,6 +9,8 @@ Choose a Route explicitly. Each Client owns its own connections, credentials, re
 ## Budgeted retries
 
 `Request(messages, token_budget=1000, input_reserve=400, max_tokens=300)` allows at most 300 output tokens for the first call. A failed attempt billed at 450 leaves 550 total, including the next 400-token prompt. The next output ceiling is 150. If the balance cannot cover the input plus one output token, Client stops with budget. A missing charge on a retryable failure stops a capped request with usage_missing. A final answer can still cost more than the estimate. Preserve the actual usage. This is one logical request, not a durable account. A custom transport owns any retries it performs internally.
+
+As of 0.1.15, a timeout or failure before dispatch ends the request without consuming a retry or invalidating exact charges from earlier attempts. This holds for custom transports, SDK completions and streams. A dispatched request without usage still makes the total unknown.
 
 ## Sharing request capacity
 

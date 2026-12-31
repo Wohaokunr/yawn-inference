@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.15 — local candidate
+
+- Preserve exact earlier charges when authorization fails before the next transport attempt. A local timeout no longer triggers transport retries or erases known input and output counters.
+
 ## 0.1.14
 
 - Keep the known subtotal in `reported_tokens` when retries lack a complete total. This also applies to stream collection, classified failures and `combine_usage`.
