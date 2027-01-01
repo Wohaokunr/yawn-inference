@@ -153,7 +153,10 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         raw = NS(choices=[choice], usage={"total_tokens": 8})
         create = AsyncMock(side_effect=[Exception("unsupported tool_choice"), raw])
         endpoint = Endpoint(NS(chat=NS(completions=NS(create=create))), "m", 1)
-        with self.assertRaisesRegex(InferenceError, "invalid_tool_calls"):
+        with (
+            self.assertWarnsRegex(UserWarning, "tool_choice"),
+            self.assertRaisesRegex(InferenceError, "invalid_tool_calls"),
+        ):
             await endpoint.complete(request)
         self.assertEqual(endpoint.usage, raw.usage)
         assert create.await_args is not None
@@ -333,13 +336,17 @@ class Tests(unittest.IsolatedAsyncioTestCase):
             gate = AsyncMock(side_effect=[True, allowed])
             endpoint = Endpoint(client, "example", 1, current=gate)
             if allowed:
-                reply = await endpoint.complete(request)
+                with self.assertWarnsRegex(UserWarning, "tool_choice"):
+                    reply = await endpoint.complete(request)
                 self.assertEqual(reply.usage, {"total_tokens": 9})
                 assert create.await_args is not None
                 self.assertEqual(create.await_args.kwargs["tools"], list(tools[1:]))
                 self.assertNotIn("tool_choice", endpoint.params)
             else:
-                with self.assertRaisesRegex(InferenceError, "revoked"):
+                with (
+                    self.assertWarnsRegex(UserWarning, "tool_choice"),
+                    self.assertRaisesRegex(InferenceError, "revoked"),
+                ):
                     await endpoint.complete(request)
                 create.assert_awaited_once()
             self.assertEqual(gate.await_count, 2)
@@ -365,7 +372,8 @@ class Tests(unittest.IsolatedAsyncioTestCase):
             chat=SimpleNamespace(completions=SimpleNamespace(create=send)),
         )
         request = Request((), ({"type": "function"},), tool_choice="none")
-        await Endpoint(sdk, "m", 1, pool=pool).complete(request)
+        with self.assertWarnsRegex(UserWarning, "tool_choice"):
+            await Endpoint(sdk, "m", 1, pool=pool).complete(request)
         self.assertTrue(Endpoint(sdk, "m", 1, pool=pool).without_choice)
         self.assertFalse(Endpoint(sdk, "m2", 1, pool=pool).without_choice)
         self.assertFalse(
@@ -392,7 +400,10 @@ class Tests(unittest.IsolatedAsyncioTestCase):
             tool_choice="auto",
             current=AsyncMock(side_effect=[True, False]),
         )
-        with self.assertRaisesRegex(InferenceError, "revoked"):
+        with (
+            self.assertWarnsRegex(UserWarning, "tool_choice"),
+            self.assertRaisesRegex(InferenceError, "revoked"),
+        ):
             await anext(endpoint.stream(request))
         client.with_options.assert_called_once_with(max_retries=0)
         send.assert_awaited_once()

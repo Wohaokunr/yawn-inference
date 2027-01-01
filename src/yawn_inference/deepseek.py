@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import time
+import warnings
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -69,18 +70,39 @@ def configure_generation(
     if enabled:
         if effort and effort != "none":
             params["reasoning_effort"] = _EFFORT[effort]
-        params.pop("temperature", None)
-        for key in ("temperature", "presence_penalty", "frequency_penalty"):
-            extra.pop(key, None)
+        ignored = {"temperature", "presence_penalty", "frequency_penalty"}.intersection(
+            extra
+        )
+        if "temperature" in params:
+            ignored.add("temperature")
+            del params["temperature"]
+        if ignored:
+            warnings.warn(
+                "DeepSeek thinking mode omitted " + ", ".join(sorted(ignored)),
+                stacklevel=2,
+            )
+            for key in ignored:
+                extra.pop(key, None)
     elif responses:
         params["reasoning_effort"] = "none"
+    if not enabled and (mode == "enabled" or effort not in (None, "none")):
+        warnings.warn(
+            "DeepSeek disabled reasoning for a forced Chat tool or explicit thinking='disabled'.",
+            stacklevel=2,
+        )
     if not responses and (mode or forced or effort == "none"):
         extra["thinking"] = {"type": "enabled" if enabled else "disabled"}
     if "top_p" in extra:
+        requested = extra["top_p"]
         if capabilities.thinking_top_p and enabled:
             extra["top_p"] = max(0.95, extra["top_p"])
         elif capabilities.thinking_top_p or enabled:
             extra.pop("top_p")
+        if extra.get("top_p") != requested:
+            warnings.warn(
+                "DeepSeek adjusted or omitted top_p for this model and thinking mode.",
+                stacklevel=2,
+            )
     if extra:
         params["extra_body"] = extra
     limit = params.get("max_tokens")

@@ -23,12 +23,15 @@ class Route:
 
     def __post_init__(self) -> None:
         if (
-            not self.model
-            or not self.base_url
-            or not self.key
+            not all(
+                isinstance(s, str) and s.strip()
+                for s in (self.model, self.base_url, self.key)
+            )
+            or (self.proxy is not None and not isinstance(self.proxy, str))
             or self.api not in {"chat", "responses"}
         ):
             raise ValueError("Invalid model route")
+        object.__setattr__(self, "modalities", frozenset(self.modalities))
 
 
 @dataclass(frozen=True, slots=True)
@@ -55,6 +58,11 @@ class Request:
     )
 
     def __post_init__(self) -> None:
+        if isinstance(self.tool_choice, dict):
+            function = self.tool_choice.get("function")
+            name = function.get("name") if isinstance(function, dict) else None
+            if not isinstance(name, str) or not name or not self.allows_call(name):
+                raise InferenceError("invalid_tool_choice")
         if self.max_tokens is not None and (
             type(self.max_tokens) is not int or self.max_tokens <= 0
         ):
@@ -82,10 +90,11 @@ class Request:
             return False
         if isinstance(self.tool_choice, dict):
             target = (self.tool_choice.get("function") or {}).get("name")
-            return target == name and any(
-                (tool.get("function") or {}).get("name") == name for tool in self.tools
-            )
-        return True
+            if target != name:
+                return False
+        return any(
+            (tool.get("function") or {}).get("name") == name for tool in self.tools
+        )
 
     async def check_access(
         self, endpoint: Callable[[], Awaitable[bool]] | None = None

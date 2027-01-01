@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import warnings
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -96,6 +97,8 @@ def _part(part: dict[str, Any]) -> dict[str, Any]:
         }
     if kind == "file":
         return {**part.get("file", part), "type": "input_file"}
+    if kind == "input_audio":
+        raise InferenceError("unsupported_modality")
     return part
 
 
@@ -128,15 +131,15 @@ def input_items(messages: Sequence[Any], *, scope: str = "") -> list[dict[str, A
                     else content,
                 }
             )
-        items.extend(
-            {
-                "type": "function_call",
-                "call_id": call["id"],
-                "name": call["function"]["name"],
-                "arguments": call["function"]["arguments"],
-            }
-            for call in msg.get("tool_calls") or ()
-        )
+        for call in msg.get("tool_calls") or ():
+            items.append(
+                {
+                    "type": "function_call",
+                    "call_id": call["id"],
+                    "name": call["function"]["name"],
+                    "arguments": call["function"]["arguments"],
+                }
+            )
     return items
 
 
@@ -172,11 +175,11 @@ def response_args(
         "input": input_items(messages, scope=scope),
         "stream": params.get("stream", False),
     }
+    if params.get("extra_body"):
+        args["extra_body"] = params["extra_body"]
     if not native:
         args["store"] = False
     else:
-        if params.get("extra_body"):
-            args["extra_body"] = params["extra_body"]
         # Native Responses accepts plaintext reasoning content on tool turns only.
         args["input"] = [
             {"type": "reasoning", "content": item["content"]}
@@ -191,8 +194,14 @@ def response_args(
     if "reasoning_effort" in params:
         args["reasoning"] = {"effort": params["reasoning_effort"]}
     # 未显式关闭推理的模型可能默认开启推理并拒绝采样参数。
-    if "temperature" in params and params.get("reasoning_effort") == "none":
-        args["temperature"] = params["temperature"]
+    if "temperature" in params:
+        if params.get("reasoning_effort") == "none":
+            args["temperature"] = params["temperature"]
+        else:
+            warnings.warn(
+                "Responses omitted temperature. Only set it with reasoning_effort='none' on a compatible model.",
+                stacklevel=2,
+            )
     if fmt := params.get("response_format"):
         args["text"] = {
             "format": (

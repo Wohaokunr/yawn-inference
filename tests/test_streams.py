@@ -18,7 +18,9 @@ from yawn_inference import (
 
 class StreamTests(unittest.IsolatedAsyncioTestCase):
     async def test_responses_finishes_partial_text_and_rejects_conflicts(self):
-        async def events(final_text):
+        drained = []
+
+        async def events(final_text, *, extra=False):
             part = SimpleNamespace(type="output_text", text=final_text)
             message = SimpleNamespace(type="message", content=[part])
             response = SimpleNamespace(
@@ -26,6 +28,9 @@ class StreamTests(unittest.IsolatedAsyncioTestCase):
             )
             yield SimpleNamespace(type="response.output_text.delta", delta="one")
             yield SimpleNamespace(type="response.completed", response=response)
+            if extra:
+                yield SimpleNamespace(type="response.output_text.delta", delta="later")
+            drained.append(final_text)
 
         seen = AsyncMock()
         result = await collect_stream(
@@ -33,6 +38,13 @@ class StreamTests(unittest.IsolatedAsyncioTestCase):
             on_text=seen,
         )
         self.assertEqual(result.text, "one two")
+        self.assertEqual(drained, ["one two"])  # HTTP/1.1 needs the SDK to reach EOF.
+        with self.assertRaisesRegex(InferenceError, "stream_after_finish"):
+            await collect_stream(
+                response_deltas(
+                    events("one", extra=True), responses=True, idle_timeout=1
+                )
+            )
         self.assertEqual(
             [call.args[0] for call in seen.await_args_list], ["one", " two"]
         )

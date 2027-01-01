@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 from .clients import ClientPool
 from .errors import InferenceError, classify_llm_error
-from .model import Delta
+from .model import Delta, Request, Route
 from .retry import TRANSIENT_ERRORS, retry_after_seconds
 from .transport import Endpoint
 from .usage import combine_usage
@@ -22,7 +22,17 @@ if TYPE_CHECKING:
 
     from typing_extensions import Self
 
-    from .model import Completion, Request, Route
+    from .model import Completion
+
+
+async def complete(route: Route, request: str | Request) -> Completion:
+    """Make one request, closing the owned connection before returning."""
+    if isinstance(request, str):
+        request = Request(({"role": "user", "content": request},))
+    if not isinstance(route, Route) or not isinstance(request, Request):
+        raise TypeError("Expected a Route and either text or a Request")
+    async with Client({"default": route}) as client:
+        return await client.complete(request)
 
 
 class Transport(Protocol):

@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.16rc1](https://github.com/Wohaokunr/yawn-inference/releases/tag/v0.1.16rc1) · 预发布版
+
+- 新增 `await complete(route, text_or_request)`，沿用现有 Client、重试、计量与关闭路径。
+- 限制单个 Endpoint 的并发交换，保留调用者拥有的 SDK。拒绝未声明的工具和会覆盖授权、预算或协议控制的扩展字段。
+- 保留 Responses 的提供方扩展，明确诊断未生效的采样、思考和工具选项。Responses 不接受音频输入，Chat 保留原有格式。
+- Responses 流收到完成事件后继续读到 SDK 正常结束，使 HTTP/1.1 连接可以归还连接池。拒绝终态后的额外内容，超时和提前退出仍会关闭流。
+- [在线示例](examples/complete.py)取代旧的 Echo 演示，自动测试继续使用本地传输。
+
 ## [0.1.15](https://github.com/Wohaokunr/yawn-inference/releases/tag/v0.1.15)
 
 - Preserve exact earlier charges when authorization fails before the next transport attempt. A local timeout no longer triggers transport retries or erases known input and output counters.

@@ -49,11 +49,14 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(body["temperature"], 0.4)
             self.assertEqual(body["extra_body"], {"top_p": 0.5})
         for model in (MODEL, "deepseek-v4-flash", "deepseek-v4-flash-vision-exp"):
-            body = encode(request, model=model)
+            with self.assertWarnsRegex(UserWarning, "temperature") as seen:
+                body = encode(request, model=model)
+            self.assertTrue(any("top_p" in str(w.message) for w in seen.warnings))
             self.assertNotIn("temperature", body)
             self.assertEqual(body["reasoning_effort"], "high")
             self.assertEqual(body["extra_body"], {"top_p": 0.95})
-        self.assertNotIn("extra_body", encode(request, model="deepseek-v4-pro"))
+        with self.assertWarnsRegex(UserWarning, "top_p"):
+            self.assertNotIn("extra_body", encode(request, model="deepseek-v4-pro"))
         self.assertEqual(request.extra_body, {"top_p": 0.5})
         for effort, mapped in (
             ("minimal", "low"),
@@ -74,7 +77,8 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
                 thinking="enabled",
                 reasoning_effort="max",
             )
-            body = encode(data)
+            with self.assertWarnsRegex(UserWarning, "disabled reasoning"):
+                body = encode(data)
             self.assertEqual(body["extra_body"]["thinking"]["type"], "disabled")
             self.assertEqual(body["tools"], [READ])
             self.assertEqual(body["tool_choice"], choice)
@@ -92,9 +96,12 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
             reasoning_effort="high",
             temperature=0.5,
         )
-        self.assertEqual(encode(data, responses=True)["reasoning"], {"effort": "none"})
-        self.assertEqual(encode(data)["temperature"], 0.5)
-        self.assertNotIn("reasoning_effort", encode(data))
+        with self.assertWarnsRegex(UserWarning, "disabled reasoning"):
+            responses = encode(data, responses=True)
+            chat = encode(data)
+        self.assertEqual(responses["reasoning"], {"effort": "none"})
+        self.assertEqual(chat["temperature"], 0.5)
+        self.assertNotIn("reasoning_effort", chat)
         schema = {
             "type": "json_schema",
             "json_schema": {"name": "answer", "schema": {"type": "object"}},

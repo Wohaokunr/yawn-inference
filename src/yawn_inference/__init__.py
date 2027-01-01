@@ -1,7 +1,7 @@
 """Public types do not import a vendor SDK or construct a client."""
 
 from .capabilities import ModelCapabilities, model_capabilities
-from .client import Client, Transport
+from .client import Client, Transport, complete
 from .clients import ClientPool, ProviderUnavailableError, new_client
 from .errors import InferenceError, classify_llm_error
 from .model import (
@@ -43,6 +43,7 @@ __all__ = [
     "classify_llm_error",
     "collect_stream",
     "combine_usage",
+    "complete",
     "message_result",
     "model_capabilities",
     "new_client",

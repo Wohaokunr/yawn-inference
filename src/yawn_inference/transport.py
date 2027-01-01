@@ -6,6 +6,8 @@ import asyncio
 import hashlib
 import json
 import time
+import warnings
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
@@ -17,7 +19,7 @@ from .model import Completion, Delta, Invocation, Request
 from .usage import usage_tokens
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Awaitable, Callable
+    from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator
 
     from .clients import ClientPool
 
@@ -33,16 +35,18 @@ def request_params(
     scope: str = "",
 ) -> dict[str, Any]:
     """Encode the same request for a pooled client or an existing SDK connection."""
-    capabilities = capabilities or ModelCapabilities()
+    native = capabilities is not None and capabilities.protocol == "deepseek"
     params: dict[str, Any] = {
         "model": model,
-        "messages": list(request.messages),
+        "messages": list(request.messages) if native else request.messages,
         "stream": stream,
     }
     if request.tools:
-        params["tools"] = list(request.tools)
+        params["tools"] = request.tools if responses else list(request.tools)
         if request.tool_choice is not None:
             params["tool_choice"] = request.tool_choice
+    elif request.tool_choice not in (None, "none", "auto"):
+        raise InferenceError("tool_choice_requires_tools")
     for key in (
         "max_tokens",
         "temperature",
@@ -63,13 +67,30 @@ def request_params(
             "max_output_tokens",
         }.isdisjoint(extra):
             raise InferenceError("bad_request")
+        if not {
+            "model",
+            "messages",
+            "input",
+            "tools",
+            "tool_choice",
+            "stream",
+            "store",
+        }.isdisjoint(extra):
+            raise InferenceError("conflicting_extra_body")
         if request.thinking is not None:
             extra["thinking"] = {"type": request.thinking}
-        params["extra_body"] = extra
-    native = capabilities.protocol == "deepseek"
+        if responses and not native and "thinking" in extra:
+            del extra["thinking"]
+            warnings.warn(
+                "Responses omitted thinking. Use reasoning_effort on compatible models.",
+                stacklevel=2,
+            )
+        if extra:
+            params["extra_body"] = extra
     if native:
         from .deepseek import configure_generation
 
+        assert capabilities is not None
         configure_generation(params, capabilities, responses=responses)
     if responses:
         return response_args(task, params, scope=scope, native=native)
@@ -104,6 +125,7 @@ class Endpoint:
     result: Completion | None = field(default=None, init=False)
     usage: dict[str, int] = field(default_factory=dict, init=False)
     first_text_seconds: float | None = field(default=None, init=False)
+    _busy: bool = field(default=False, init=False)
 
     def __post_init__(self) -> None:
         url = str(getattr(self.client, "base_url", "") or self.base_url)
@@ -162,13 +184,23 @@ class Endpoint:
             choices=[SimpleNamespace(message=message, finish_reason=result.finish)],
         )
 
-    def _start(self, request: Request) -> tuple[Any, float]:
-        deadline = time.monotonic() + self.timeout
+    @contextmanager
+    def _exchange(self) -> Iterator[None]:
+        if self._busy:
+            raise InferenceError("endpoint_busy")
         self.response = None
         self.result = None
         self.usage = {}
         self.params = {}
         self.first_text_seconds = None
+        self._busy = True
+        try:
+            yield
+        finally:
+            self._busy = False
+
+    def _start(self, request: Request) -> tuple[Any, float]:
+        deadline = time.monotonic() + self.timeout
         client = self.client
         guarded = self.current is not None or request.current is not None
         if (
@@ -205,16 +237,21 @@ class Endpoint:
         """Return a complete batch of named answers or None, retaining billed usage."""
         from .openai import decision_params, decision_values
 
-        client, deadline = self._start(request)
-        self.params = decision_params(route, self.model, request.messages, questions)
-        remaining = await self._authorize(request, deadline)
-        if request.on_attempt:
-            request.on_attempt()
-        self.response = await asyncio.wait_for(
-            client.decisions.create(**self.params), remaining
-        )
-        self.usage = usage_tokens(self.response)
-        return decision_values(getattr(self.response, "answers", None) or [], questions)
+        with self._exchange():
+            client, deadline = self._start(request)
+            self.params = decision_params(
+                route, self.model, request.messages, questions
+            )
+            remaining = await self._authorize(request, deadline)
+            if request.on_attempt:
+                request.on_attempt()
+            self.response = await asyncio.wait_for(
+                client.decisions.create(**self.params), remaining
+            )
+            self.usage = usage_tokens(self.response)
+            return decision_values(
+                getattr(self.response, "answers", None) or [], questions
+            )
 
     async def _send(self, request: Request, route: str, *, stream: bool) -> Any:
         from .openai import tool_choice_unsupported, without_tool_choice
@@ -223,6 +260,10 @@ class Endpoint:
         while True:
             choice = request.tool_choice if request.tools else None
             if choice is not None and self.without_choice:
+                warnings.warn(
+                    "Provider does not support tool_choice. Filtering the tool list cannot force a call.",
+                    stacklevel=2,
+                )
                 request = replace(
                     request,
                     tools=tuple(without_tool_choice(list(request.tools), choice)),
@@ -273,69 +314,73 @@ class Endpoint:
         self, request: Request, *, route: str = "completion"
     ) -> AsyncGenerator[Delta, None]:
         """The timeout bounds stream acquisition and each idle interval."""
-        started = time.monotonic()
-        structured = self._native and _json_mode(request)
-        fragments: list[str] = []
-        names: dict[int, str] = {}
-        rejected = False
-        terminal = None
-        stream = await self._send(request, route, stream=True)
-        try:
-            async for part in response_deltas(
-                stream,
-                responses=self.responses,
-                idle_timeout=self.timeout,
-                scope=self._scope,
-                replay=self._native and bool(request.tools),
-            ):
-                self.usage.update(part.usage)
-                if part.index is not None:
-                    if not request.allows_calls:
-                        rejected = True
-                    elif isinstance(request.tool_choice, dict):
-                        names[part.index] = names.get(part.index, "") + part.name
-                if part.finish in {"stop", "tool_calls"} and names:
-                    rejected = any(not request.allows_call(n) for n in names.values())
-                # Chat may bill in a final usage-only chunk after finish_reason.
-                if rejected and not part.usage:
-                    continue
-                if part.text:
-                    if self.first_text_seconds is None and part.text.strip():
-                        self.first_text_seconds = time.monotonic() - started
-                    if structured:
-                        fragments.append(part.text)
+        with self._exchange():
+            started = time.monotonic()
+            structured = self._native and _json_mode(request)
+            fragments: list[str] = []
+            names: dict[int, str] = {}
+            rejected = False
+            terminal = None
+            stream = await self._send(request, route, stream=True)
+            try:
+                async for part in response_deltas(
+                    stream,
+                    responses=self.responses,
+                    idle_timeout=self.timeout,
+                    scope=self._scope,
+                    replay=self._native and bool(request.tools),
+                ):
+                    self.usage.update(part.usage)
+                    if part.index is not None:
+                        if not request.allows_calls:
+                            rejected = True
+                        else:
+                            names[part.index] = names.get(part.index, "") + part.name
+                    if part.finish in {"stop", "tool_calls"} and names:
+                        rejected = any(
+                            not request.allows_call(n) for n in names.values()
+                        )
+                    # Chat may bill in a final usage-only chunk after finish_reason.
+                    if rejected and not part.usage:
                         continue
-                if part.finish and self._native:
-                    # Native validation may fail. Drain any trailing usage first.
-                    terminal = part
-                    continue
-                yield part
-            if rejected:
-                raise InferenceError("invalid_tool_calls")
-            if terminal and terminal.finish:
-                _check_finish(terminal.finish)
-                if structured and terminal.finish == "stop":
-                    text = "".join(fragments)
-                    _validate_object(text)
-                    yield Delta(text=text)
-                yield terminal
-        except InferenceError as exc:
-            self.usage.update(exc.usage)
-            raise InferenceError(exc.kind, usage=self.usage) from None
-        finally:
-            await _finish_close(stream.close())
+                    if part.text:
+                        if self.first_text_seconds is None and part.text.strip():
+                            self.first_text_seconds = time.monotonic() - started
+                        if structured:
+                            fragments.append(part.text)
+                            continue
+                    if part.finish and self._native:
+                        # Native validation may fail. Drain any trailing usage first.
+                        terminal = part
+                        continue
+                    yield part
+                if rejected:
+                    raise InferenceError("invalid_tool_calls")
+                if terminal and terminal.finish:
+                    _check_finish(terminal.finish)
+                    if structured and terminal.finish == "stop":
+                        text = "".join(fragments)
+                        _validate_object(text)
+                        yield Delta(text=text)
+                    yield terminal
+            except InferenceError as exc:
+                self.usage.update(exc.usage)
+                raise InferenceError(exc.kind, usage=self.usage) from None
+            finally:
+                await _finish_close(stream.close())
 
     async def complete(
         self, request: Request, *, route: str = "completion"
     ) -> Completion:
-        raw = await self._send(request, route, stream=False)
-        self.usage = usage_tokens(raw)
-        try:
-            self.result = self._decode(request, raw)
-        except InferenceError as exc:
-            raise InferenceError(exc.kind, usage=self.usage) from None
-        self.response = raw
-        return self.result
+        with self._exchange():
+            raw = await self._send(request, route, stream=False)
+            self.usage = usage_tokens(raw)
+            try:
+                self.result = self._decode(request, raw)
+            except InferenceError as exc:
+                raise InferenceError(exc.kind, usage=self.usage) from None
+            self.response = raw
+            return self.result
 
     def _decode(self, request: Request, raw: Any) -> Completion:
         from .openai import ChatReplay, response_completion
@@ -451,6 +496,14 @@ async def response_deltas(
             if not finished:
                 raise InferenceError("stream_interrupted") from None
             return
+        if not responses:
+            # Chat can send a usage-only chunk after its last choice.
+            if usage := usage_tokens(chunk):
+                yield Delta(usage=usage)
+            if not chunk.choices:
+                continue
+        if finished:
+            raise InferenceError("stream_after_finish")
         if responses:
             if chunk.type == "response.output_text.delta":
                 previews.append(chunk.delta)
@@ -488,15 +541,10 @@ async def response_deltas(
                         name=call.name,
                         arguments=call.arguments,
                     )
+                # Let the SDK consume the HTTP/1.1 body before returning it to the pool.
+                finished = True
                 yield Delta(finish=value.finish, continuation=value.continuation)
-                return
             continue
-        if usage := usage_tokens(chunk):
-            yield Delta(usage=usage)
-        if not chunk.choices:
-            continue
-        if finished:
-            raise InferenceError("stream_after_finish")
         choice = chunk.choices[0]
         part = choice.delta
         if replay and isinstance(
