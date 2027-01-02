@@ -82,6 +82,46 @@ class StreamTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(source.closed)
             self.assertEqual(client.usage, {"total_tokens": 4})
 
+    async def test_usage_survives_cancellation_during_delivery_check(self):
+        import asyncio
+
+        checking = asyncio.Event()
+
+        async def current():
+            if stream.sent:
+                checking.set()
+                await asyncio.Event().wait()
+            return True
+
+        class Stream:
+            sent = False
+            close = AsyncMock()
+
+            async def __aiter__(self):
+                self.sent = True
+                yield SimpleNamespace(choices=[], usage={"total_tokens": 4})
+
+        stream = Stream()
+        async with Client(
+            Route("m", "https://example.invalid", "k"), retries=1
+        ) as client:
+            with (
+                patch.object(client, "_client", return_value=None),
+                patch(
+                    "yawn_inference.transport.request_completion", return_value=stream
+                ) as send,
+            ):
+                task = asyncio.create_task(
+                    collect_stream(client.stream(Request((), current=current)))
+                )
+                await asyncio.wait_for(checking.wait(), 2)
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+            stream.close.assert_awaited_once()
+            send.assert_awaited_once()
+            self.assertEqual(client.usage, {"total_tokens": 4})
+
     async def test_guarded_stream_checks_fragmented_choice_and_final_usage(self):
         import asyncio
         from types import SimpleNamespace as NS

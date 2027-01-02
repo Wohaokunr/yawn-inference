@@ -7,7 +7,6 @@ import contextlib
 import math
 import time
 from collections.abc import Awaitable, Callable
-from email.utils import parsedate_to_datetime
 from typing import TypeVar
 
 T = TypeVar("T")
@@ -56,6 +55,8 @@ def retry_after_seconds(exc: BaseException) -> float | None:
         except ValueError:
             if scale != 1:
                 continue
+            from email.utils import parsedate_to_datetime
+
             try:
                 delay = parsedate_to_datetime(raw).timestamp() - time.time()
             except (TypeError, ValueError, OverflowError):

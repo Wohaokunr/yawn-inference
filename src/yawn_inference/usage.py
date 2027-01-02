@@ -1,6 +1,71 @@
-"""统一读取两种协议的用量，供成本、调试与指标使用。"""
+"""Normalize token counters and meter each exchange exactly once."""
 
 from __future__ import annotations
+
+from collections import Counter
+
+from .errors import InferenceError
+
+
+def check_usage(usage: dict[str, int]) -> None:
+    """Check counters reported by a direct implementation, never infer them."""
+    if not isinstance(usage, dict) or any(
+        not isinstance(key, str)
+        or not key
+        or key == "attempts"
+        or type(value) is not int
+        or value < 0
+        for key, value in usage.items()
+    ):
+        raise InferenceError("invalid_usage")
+
+
+def record_usage(
+    snapshot: dict[str, int],
+    counts: dict[str, int],
+    *,
+    incremental: bool = False,
+    account: Counter[str] | None = None,
+) -> dict[str, int]:
+    """Settle one attempt. Repeated snapshots never bill twice or erase a charge."""
+    check_usage(counts)
+    if (
+        "input_tokens" in counts
+        or "output_tokens" in counts
+        or "prompt_cache_hit_tokens" in counts
+        or "prompt_cache_miss_tokens" in counts
+    ):
+        # Legacy aliases. Derive a total only after merging split updates.
+        aliases = usage_tokens({"usage": counts})
+        aliases.pop("total_tokens", None)
+        counts = {**counts, **aliases}
+    if "total_tokens" in counts:
+        if not incremental and counts["total_tokens"] < snapshot.get("total_tokens", 0):
+            raise InferenceError("invalid_usage", usage=snapshot)
+        if "reported_tokens" in snapshot:
+            previous = snapshot.pop("reported_tokens")
+            if account is not None:
+                account["reported_tokens"] -= previous
+    for key, value in counts.items():
+        before = snapshot.get(key, 0)
+        change = value if incremental else value - before
+        snapshot[key] = before + change
+        if account is not None:
+            account[key] += change
+    if (
+        "total_tokens" not in counts
+        and "reported_tokens" not in snapshot
+        and ("prompt_tokens" in counts or "completion_tokens" in counts)
+        and "prompt_tokens" in snapshot
+        and "completion_tokens" in snapshot
+    ):
+        total = snapshot["prompt_tokens"] + snapshot["completion_tokens"]
+        change = total - snapshot.get("total_tokens", 0)
+        if change >= 0:
+            if account is not None:
+                account["total_tokens"] += change
+            snapshot["total_tokens"] = total
+    return snapshot
 
 
 def combine_usage(
@@ -77,6 +142,14 @@ def usage_tokens(response: object | None) -> dict[str, int]:
         "reasoning_tokens": _usage_value(outputs, "reasoning_tokens"),
         "safety_tokens": _usage_value(outputs, "safety_tokens"),
     }
+    tools = _usage_value(usage, "server_tool_use")
+    if tools is not None:
+        for name, unit in (
+            ("tool_search", "searches"),
+            ("tool_fetch", "fetches"),
+            ("tool_image_search", "image_searches"),
+        ):
+            values[unit] = _usage_value(tools, name)
     counts = {
         key: value for key, value in values.items() if type(value) is int and value >= 0
     }

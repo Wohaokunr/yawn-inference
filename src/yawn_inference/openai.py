@@ -9,13 +9,19 @@ import warnings
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from .chat import ChatReplay, assistant_payload
+from .content import Part, VideoEvidence
 from .errors import InferenceError
-from .model import ChatReplay, Completion, Invocation, assistant_payload
+from .model import Completion, Invocation
+from .outputs import hosted_parts, text_parts
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from openai.types.responses import Response
+
+    from .capabilities import ModelCapabilities
+    from .decisions import Answer, Evidence, Question
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -24,6 +30,58 @@ class _ResponseReplay:
     output: list[dict[str, Any]]
     text: str
     calls: tuple[Invocation, ...]
+
+
+def output_format(
+    caps: ModelCapabilities, schema: dict[str, Any], *, strict: bool
+) -> dict[str, Any] | None:
+    if caps.json_schema:
+        return {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "answer",
+                "strict": True,
+                "schema": _closed_schema(schema),
+            },
+        }
+    if strict:
+        raise InferenceError("unsupported_format")
+    return {"type": "json_object"} if caps.json_object else None
+
+
+def _closed_schema(schema: dict[str, Any]) -> dict[str, Any]:
+    """Project the dataclass subset. Defaults remain local to the Python decoder."""
+    properties = enum_values = characters = 0
+
+    def visit(item: dict[str, Any], depth: int) -> dict[str, Any]:
+        nonlocal properties, enum_values, characters
+        out = {k: v for k, v in item.items() if k != "default"}
+        if depth > 10:
+            raise InferenceError("schema_limit")
+        if "properties" in out:
+            fields = out["properties"]
+            properties += len(fields)
+            characters += sum(map(len, fields))
+            out.update(
+                properties={k: visit(v, depth + 1) for k, v in fields.items()},
+                required=list(fields),
+                additionalProperties=False,
+            )
+        if "items" in out:
+            out["items"] = visit(out["items"], depth + 1)
+        if "enum" in out:
+            values = out["enum"]
+            size = sum(len(v) for v in values if isinstance(v, str))
+            if len(values) > 250 and size > 15000:
+                raise InferenceError("schema_limit")
+            enum_values += len(values)
+            characters += size
+        return out
+
+    result = visit(schema, 1)
+    if properties > 5000 or characters > 120000 or enum_values > 1000:
+        raise InferenceError("schema_limit")
+    return result
 
 
 class _AssistantTurn(dict[str, Any]):
@@ -78,6 +136,8 @@ def chat_messages(
             state = msg.state
             if replay and isinstance(state, ChatReplay) and msg.matches(scope):
                 msg = {**msg, "reasoning_content": state.reasoning_content}
+                if state.server_calls:
+                    msg["server_tool_calls"] = list(state.server_calls)
             else:
                 msg = dict(msg)
         result.append(msg)
@@ -86,19 +146,23 @@ def chat_messages(
 
 def _part(part: dict[str, Any]) -> dict[str, Any]:
     kind = part["type"]
+    boundary = (
+        {"prompt_cache_breakpoint": part["prompt_cache_breakpoint"]}
+        if "prompt_cache_breakpoint" in part
+        else {}
+    )
     if kind == "text":
-        return {"type": "input_text", "text": part["text"]}
+        return {"type": "input_text", "text": part["text"], **boundary}
     if kind == "image_url":
         image = part["image_url"]
         return {
             "type": "input_image",
             "image_url": image["url"],
             "detail": image.get("detail", "auto"),
+            **boundary,
         }
     if kind == "file":
         return {**part.get("file", part), "type": "input_file"}
-    if kind == "input_audio":
-        raise InferenceError("unsupported_modality")
     return part
 
 
@@ -118,7 +182,9 @@ def input_items(messages: Sequence[Any], *, scope: str = "") -> list[dict[str, A
                 {
                     "type": "function_call_output",
                     "call_id": msg["tool_call_id"],
-                    "output": content or "",
+                    "output": [_part(p) for p in content]
+                    if isinstance(content, list)
+                    else content or "",
                 }
             )
             continue
@@ -154,9 +220,7 @@ def prefix_key(
         else None
     )
     prefix = {
-        key: settings[key]
-        for key in ("tools", "text", "reasoning", "questions")
-        if key in settings
+        key: settings[key] for key in ("tools", "text", "reasoning") if key in settings
     }
     raw = json.dumps(
         [task, model, head, prefix], ensure_ascii=False, separators=(",", ":")
@@ -211,11 +275,20 @@ def response_args(
             )
         }
     if tools := params.get("tools"):
+        from .hosted import includes
+
         args["tools"] = [
-            {"type": "function", "strict": False, **tool["function"]} for tool in tools
+            {"type": "function", "strict": False, **tool["function"]}
+            if tool.get("type") == "function"
+            else tool
+            for tool in tools
         ]
+        if params.get("_search"):
+            from .discovery import encode_search
+
+            encode_search(args, params["_search"], native=native)
         if not native:
-            args["include"] = ["reasoning.encrypted_content"]
+            args["include"] = includes(tools)
         if choice := params.get("tool_choice"):
             args["tool_choice"] = (
                 {"type": "function", "name": choice["function"]["name"]}
@@ -233,6 +306,7 @@ def response_completion(
     *,
     scope: str = "",
     replay_text: bool = False,
+    video: dict[str, VideoEvidence] | None = None,
 ) -> Completion:
     """一次性转换输出。截断、拒答和失败都不能执行半截的工具调用。"""
 
@@ -244,17 +318,36 @@ def response_completion(
         raise InferenceError("server" if response.status == "failed" else "incomplete")
     calls = []
     texts = []
+    parts: list[Part] = []
     refused = False
     partial = response.status == "incomplete" or response.incomplete_details is not None
+    seen: set[str] = set()
     for item in response.output:
         if getattr(item, "status", None) in {"in_progress", "incomplete"}:
             partial = True
         if item.type == "function_call" and not partial:
             calls.append(Invocation(item.call_id, item.name, item.arguments))
+            parts.append(calls[-1])
+        elif item.type == "video_read_call" and video is not None:
+            parts.append(video[item.call_id])
+        elif item.type in {"tool_search_call", "tool_search_output"}:
+            from .discovery import parse_search
+
+            parse_search(item, parts, usage)
+        elif item.type in {
+            "web_search_call",
+            "code_interpreter_call",
+            "image_generation_call",
+            "file_search_call",
+        }:
+            parts.extend(hosted_parts(item, seen, usage, native=replay_text))
         elif item.type == "message":
             for part in item.content:
                 if part.type == "output_text":
                     texts.append(part.text)
+                    parts.extend(
+                        text_parts(part.text, getattr(part, "annotations", None))
+                    )
                 elif part.type == "refusal":
                     refused = True
     if partial or refused:
@@ -267,50 +360,25 @@ def response_completion(
     finish = "tool_calls" if calls else "stop"
     text, batch = "".join(texts), tuple(calls)
     replay = None
-    if calls or replay_text:
+    if calls or replay_text or usage.get("tool_searches"):
+        from .content import Discovery
+        from .discovery import replay_item
+
+        if calls and any(
+            isinstance(p, Discovery) and p.execution == "client" for p in parts
+        ):
+            raise InferenceError("mixed_tool_search")
         replay = _ResponseReplay(
             scope,
-            [i.model_dump(mode="json", exclude_none=True) for i in response.output],
+            [
+                replay_item(i)
+                for i in response.output
+                if i.type != "image_generation_call"
+            ],
             text,
             batch,
         )
-    return Completion(text, batch, finish, usage, replay)
-
-
-def _in_range(value: object, upper: int) -> bool:
-    return (
-        isinstance(value, (int, float))
-        and not isinstance(value, bool)
-        and 0 <= value <= upper
-    )
-
-
-def decision_values(
-    answers: list[Any], questions: list[dict[str, Any]]
-) -> dict[str, float | bool | str] | None:
-    """按名称核对整批答案。拒答、缺项、越界或重复都不视为肯定判断。"""
-
-    expected = {q["name"]: q for q in questions}
-    values: dict[str, float | bool | str] = {}
-    for answer in answers:
-        question = expected.pop(answer.name, None)
-        if not question or answer.type != question["type"]:
-            return None
-        if answer.type == "predicate" and _in_range(answer.probability, 1):
-            values[answer.name] = answer.probability
-        elif (
-            answer.type == "choice"
-            and isinstance(answer.choice, (str, bool))
-            and answer.choice in [option["value"] for option in question["choices"]]
-        ):
-            values[answer.name] = answer.choice
-        elif answer.type == "score" and _in_range(
-            answer.score, len(question["levels"]) - 1
-        ):
-            values[answer.name] = answer.score
-        else:
-            return None
-    return values if not expected and len(values) == len(questions) else None
+    return Completion(text, batch, finish, usage, replay, parts=tuple(parts))
 
 
 def without_tool_choice(
@@ -351,12 +419,248 @@ def multimodal_unsupported(error: BaseException) -> bool:
     return any(marker in text for marker in markers)
 
 
+def encode_question(q: Question) -> dict[str, Any]:
+    if q.choices and q.levels:
+        raise InferenceError("invalid_question")
+    item: dict[str, Any] = {
+        "type": "predicate",
+        "name": q.name,
+        "instructions": q.instructions,
+    }
+    if q.images:
+        item["instructions"] = [
+            {"type": "input_text", "text": q.instructions},
+            *({"type": "input_image", "image_url": url} for url in q.images),
+        ]
+    if q.choices:
+        item.update(type="choice", choices=[{"value": v} for v in q.choices])
+    if q.levels:
+        item.update(type="score", levels=[{"label": v} for v in q.levels])
+    return item
+
+
+def _parts(content: Any, role: str) -> None:
+    from .decisions import _json_evidence
+
+    if isinstance(content, str) and (content.strip() or role == "tool"):
+        return
+    if not isinstance(content, list) or not content:
+        raise InferenceError("invalid_evidence")
+    for part in content:
+        if not isinstance(part, dict):
+            raise InferenceError("invalid_evidence")
+        kind = part.get("type")
+        if "prompt_cache_breakpoint" in part and (
+            role == "question"
+            or kind not in {"input_text", "input_image"}
+            or part["prompt_cache_breakpoint"] != {"mode": "explicit"}
+        ):
+            raise InferenceError("invalid_cache_boundary")
+        if role == "assistant":
+            if kind not in {"output_text", "refusal"} or not isinstance(
+                part.get("text" if kind == "output_text" else "refusal"), str
+            ):
+                raise InferenceError("invalid_evidence")
+        elif kind == "input_text" and isinstance(part.get("text"), str):
+            continue
+        elif role in {"user", "tool", "question"} and kind == "input_image":
+            url = part.get("image_url")
+            if (
+                not isinstance(url, str)
+                or not url.startswith(("data:image/", "https://", "http://"))
+                or "file_id" in part
+            ):
+                raise InferenceError("invalid_evidence")
+        elif kind == "input_json" and role in {"user", "question"}:
+            _json_evidence(part.get("data"))
+        else:
+            raise InferenceError("invalid_evidence")
+
+
+def validate_input(
+    items: list[dict[str, Any]], questions: list[dict[str, Any]]
+) -> None:
+    if not items or not questions:
+        raise InferenceError("invalid_decision_request")
+    for question in questions:
+        kind = question.get("type")
+        if kind not in ("predicate", "choice", "score"):
+            raise InferenceError("invalid_question")
+        _parts(question.get("instructions"), "question")
+        if kind != "predicate":
+            options = question.get("choices" if kind == "choice" else "levels")
+            if (
+                not isinstance(options, list)
+                or not 2 <= len(options) <= (255 if kind == "choice" else 10)
+                or not all(isinstance(o, dict) for o in options)
+            ):
+                raise InferenceError("invalid_options")
+    calls: dict[str, str] = {}
+    for item in items:
+        kind = item.get("type", "message")
+        if kind == "message":
+            role = item["role"]
+            if role not in {"user", "system", "developer", "assistant"}:
+                raise InferenceError("invalid_evidence")
+            _parts(item["content"], role)
+            continue
+        key = item.get("call_id")
+        if not isinstance(key, str) or not key:
+            raise InferenceError("invalid_evidence")
+        if kind in {"function_call", "custom_tool_call"} and key not in calls:
+            if not item.get("name") or not isinstance(
+                item.get("input" if kind == "custom_tool_call" else "arguments"), str
+            ):
+                raise InferenceError("invalid_evidence")
+            calls[key] = kind + "_output"
+        elif key in calls and calls[key] == kind:
+            _parts(item.get("output"), "tool")
+            calls[key] = ""
+        else:
+            raise InferenceError("invalid_evidence")
+
+
 def decision_params(
-    task: str, model: str, messages: Sequence[Any], questions: list[dict[str, Any]]
-) -> dict[str, Any]:
-    params = {"model": model, "questions": questions, "input": input_items(messages)}
-    params["prompt_cache_key"] = prefix_key(task, model, messages, settings=params)
-    return params
+    task: str,
+    model: str,
+    evidence: Evidence,
+    source: tuple[Question, ...] | list[dict[str, Any]],
+    *,
+    limited: bool = False,
+) -> tuple[dict[str, Any], tuple[Question, ...]]:
+    from .decisions import Question, check_questions
+    from .model import Request
+
+    if isinstance(evidence, Request):
+        from . import chat
+
+        messages = tuple(chat.message(m) for m in evidence.messages)
+    else:
+        content = (
+            evidence
+            if isinstance(evidence, str)
+            else [{"type": "input_json", "data": evidence}]
+        )
+        messages = ({"role": "user", "content": content},)
+    questions = source if isinstance(source, list) else [q.encode() for q in source]
+    items = []
+    for message in messages:
+        if limited and (
+            set(message) != {"role", "content"} or message.get("role") != "user"
+        ):
+            raise InferenceError("unsupported_evidence")
+        if message.get("type") in {
+            "function_call",
+            "custom_tool_call",
+            "function_call_output",
+            "custom_tool_call_output",
+        }:
+            items.append(message)
+        else:
+            rows = input_items([message])
+            if message.get("phase") and rows and message.get("role") == "assistant":
+                rows[0]["phase"] = message["phase"]
+            items.extend(rows)
+    validate_input(items, questions)
+    params: dict[str, Any] = {"model": model, "questions": questions, "input": items}
+    if limited:
+        if any(
+            m.get("role") != "user" or not isinstance(m.get("content"), (str, list))
+            for m in items
+        ) or any(not isinstance(q["instructions"], str) for q in questions):
+            raise InferenceError("unsupported_evidence")
+        if len(items) == 1 and isinstance(items[0]["content"], str):
+            params["input"] = items[0]["content"]
+        else:
+            for m in items:
+                parts = m["content"]
+                if isinstance(parts, str):
+                    m["content"] = [{"type": "input_text", "text": parts}]
+                    continue
+                for part in parts:
+                    if "prompt_cache_breakpoint" in part or not (
+                        part["type"] == "input_text"
+                        or (
+                            part["type"] == "input_image"
+                            and model == "gpt-6-luna"
+                            and part["image_url"].startswith("data:image/")
+                        )
+                    ):
+                        raise InferenceError("unsupported_evidence")
+        if any(
+            len(json.dumps(params[k], ensure_ascii=False, separators=(",", ":")))
+            > 512000
+            for k in ("input", "questions")
+        ):
+            raise InferenceError("evidence_limit")
+    else:
+        params["prompt_cache_key"] = prefix_key(task, model, items, settings={})
+    if isinstance(source, list):
+        source = tuple(
+            Question(
+                q.get("name", ""),
+                q["instructions"],
+                tuple(c.get("value") for c in q["choices"])
+                if q["type"] == "choice"
+                else (),
+                tuple(c.get("label") for c in q["levels"])
+                if q["type"] == "score"
+                else (),
+            )
+            for q in source
+        )
+        check_questions(source)
+    return params, source
+
+
+async def send_decision(
+    client: Any, params: dict[str, Any]
+) -> tuple[Any, dict[str, Any]]:
+    raw = await client.decisions.create(**params)
+    rows = getattr(raw, "answers", None)
+    answers = {}
+    if isinstance(rows, list):
+        questions = params["questions"]
+        if len(rows) == len(questions) and all(
+            getattr(row, "name", None) is None for row in rows
+        ):
+            return raw, {q["name"]: row for q, row in zip(questions, rows, strict=True)}
+        for row in rows:
+            name = getattr(row, "name", None)
+            if not isinstance(name, str) or name in answers:
+                return raw, {}
+            answers[name] = row
+    return raw, answers
+
+
+def decision_answer(q: Question, raw: Any) -> Answer:
+    from .decisions import Answer, Probability, checked
+
+    kind = getattr(raw, "type", None)
+    probs = getattr(raw, "probabilities", None)
+    if not isinstance(kind, str) or (
+        probs is not None and (not isinstance(probs, list) or not probs)
+    ):
+        return Answer(q.name, "invalid")
+    if any(
+        not hasattr(p, "value") or not hasattr(p, "probability") for p in probs or ()
+    ):
+        return Answer(q.name, "invalid")
+    value = getattr(raw, "probability" if kind == "predicate" else kind, None)
+    return checked(
+        q,
+        kind,
+        value,
+        getattr(raw, "confidence", None),
+        tuple(
+            Probability(
+                p.value,
+                p.probability,
+                getattr(p, "label", ""),
+            )
+            for p in probs or ()
+        ),
+    )
 
 
 async def probe(client: Any, api: str, model: str, timeout: float) -> bool:

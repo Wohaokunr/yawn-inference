@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.1.17rc4
+
+- 基础安装移除厂商 SDK。内置模型生成和判断安装 `[openai]`，实时声音安装 `[realtime]`。Python 3.10 使用超时回移包。详见[升级说明](docs/releases/README.md)。
+- `Provider` 可直接绑定单次生成和流式异步函数。`Turn`、`Media`、`Tool` 表达输入，函数接收 `Prompt`。支持进程内计算、借用外部资源、受管 HTTP 和自定义认证头。见[协议接入](docs/guide/protocols.md)。
+- 新旧路由共用授权、总时限、重试预算与用量保护。`Completion.turn()` 回填工具与续接，`Delta.incremental` 区分新增与快照。交错调用在流正常结束后校验。含副作用的自有操作请显式设置 `retryable=False`。
+- 保留内置 Chat、Responses、DeepSeek 的参数处理和原生重放，保留单次 `Transport`、借用 SDK 和专用服务。多路由下旧传输仅作用于默认项。`VoiceTool` 为 `Tool` 的别名。
+
+## 0.1.17rc3 · 本地候选
+
+- 一份 Route 可直接建立长期 Client，复用生成、流、判断和专用服务连接。保留原命名表、借用 SDK 和短入口。客户端并发关闭两类连接。流式授权复核遇到取消时保留已接收的计量。
+- 服务能力、模型限制与单批配额分别判断。修正无判断服务显示 400 题及别名绕过限额的问题。
+- 第三方可只接网页搜索或批量判断。配置的文本表示隐藏搜索、判断及 OCR 回调中的私有参数。复用原有结果、授权和计量，不要求独立适配包。
+- 恢复身份包含有效授权及原生协议。升级前阅读[迁移说明](docs/releases/README.md)。
+
+## 0.1.17rc2 · 本地候选
+
+- 服务配置可直接绑定模型。保留 Route、借用 Endpoint、旧 Decisions 和单方法 Transport。
+- 新增 OpenRouter 命名判断、RouteLLM 约束、Perplexity 网页检索、Mistral OCR 和单函数 OCR 扩展。没有新增必装依赖。
+- 文件、知识库、托管工具和后台任务核对端点身份。OCR 页码取原文档位置，完整性未知时返回 None。见[迁移说明](docs/releases/README.md)。
+
+## 0.1.17rc1 · 本地候选 · 2027-01-01
+
+- 原有 `Route`、`complete`、`Client`、`Endpoint` 和流式收集合并保留。补充按模型与协议选择的原生输出约束、独立 Decisions、图文检索、引用及托管工具。
+- `Provider` 提供无虚构模型名的专用入口。文件、OCR、转写、语音、图像、向量检索和视频能借用长寿命 Client。文件归属与删除权分开。
+- 可选 `[realtime]` 供 WebSocket 合成和双向语音使用。后台和 Batch 任务显式提交、恢复和结算。默认对话不创建远端任务。
+- 托管动作在响应丢失后不自动重发。扩展参数不得改写授权字段或输出限额，部分旧组合在发送前拒绝。见[升级说明](docs/releases/README.md)、[能力表](docs/research/README.md)及[本地测量](docs/performance/README.md)。
+
 ## [0.1.16rc1](https://github.com/Wohaokunr/yawn-inference/releases/tag/v0.1.16rc1) · 预发布版
 
 - 新增 `await complete(route, text_or_request)`，沿用现有 Client、重试、计量与关闭路径。

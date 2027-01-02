@@ -4,17 +4,32 @@ build-backend = "uv_build"
 
 [project]
 name = "yawn-inference"
-version = "0.1.16rc1"
-description = "Asynchronous model routing, streaming and provider transports"
+version = "0.1.17rc4"
+description = "Async inference, decisions, search, media and background jobs"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 readme = "README.md"
 requires-python = ">=3.10,<4"
-dependencies = ["anyio>=4", "httpx>=0.28,<1", "openai>=3.74.1,<4"]
+dependencies = [
+    "anyio>=4",
+    "httpx>=0.28,<1",
+    "async-timeout>=5,<6; python_version < '3.11'",
+]
+
+[project.optional-dependencies]
+openai = ["openai>=3.74.1,<4"]
+realtime = ["openai[realtime]>=3.74.1,<4", "websockets>=15,<18"]
 
 [project.urls]
 Repository = "https://github.com/Wohaokunr/yawn-inference"
+Documentation = "https://github.com/Wohaokunr/yawn-inference/blob/main/docs/README.md"
 Issues = "https://github.com/Wohaokunr/yawn-inference/issues"
 
 [tool.uv.build-backend]
-source-include = ["CHANGELOG.md", "examples/*.py", "tests/*.py", "ORIGIN.md"]
+source-include = [
+    "CHANGELOG.md",
+    "ORIGIN.md",
+    "docs/**/*.md",
+    "examples/*.py",
+    "tests/*.py",
+]

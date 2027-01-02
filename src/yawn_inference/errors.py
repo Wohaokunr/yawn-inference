@@ -35,13 +35,17 @@ def classify_llm_error(exc: BaseException) -> str:
         return exc.kind
     if isinstance(exc, (TimeoutError, asyncio.TimeoutError)):
         return "timeout"
-    from openai import APIConnectionError, APITimeoutError
-
-    if isinstance(exc, APITimeoutError):
-        return "timeout"
-    if isinstance(exc, APIConnectionError):
+    if isinstance(exc, ConnectionError):
         return "connection"
-    status = getattr(exc, "status_code", None)
+    from .clients import transport_error
+
+    if kind := transport_error(exc):
+        return kind
+    status = getattr(exc, "status_code", None) or getattr(
+        getattr(exc, "response", None), "status_code", None
+    )
+    if status == 410:
+        return "expired"
     text = str(exc).lower()
     if status == 429:
         # 余额/额度用完也常是 429，但等一下再试没有用。

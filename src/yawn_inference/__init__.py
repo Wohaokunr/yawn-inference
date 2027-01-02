@@ -1,20 +1,71 @@
 """Public types do not import a vendor SDK or construct a client."""
 
+from .audio import Transcript, synthesize, transcribe
 from .capabilities import ModelCapabilities, model_capabilities
-from .client import Client, Transport, complete
+from .chat import assistant_payload
+from .client import Client, Transport, complete, decide
 from .clients import ClientPool, ProviderUnavailableError, new_client
+from .content import (
+    Artifact,
+    Citation,
+    Discovery,
+    HostedCall,
+    Invocation,
+    Media,
+    Part,
+    Source,
+    Text,
+    Tool,
+    Turn,
+    VideoEvidence,
+    VideoRead,
+)
+from .decisions import Answer, Decision, Probability, Question
 from .errors import InferenceError, classify_llm_error
+from .files import (
+    CodeInterpreter,
+    Document,
+    FileRef,
+    OCRPage,
+    OwnedFile,
+    code_interpreter,
+    delete_file,
+    file_info,
+    ocr,
+    temporary_file,
+    upload,
+)
+from .hosted import HostedTool, web_search
+from .images import image, image_generation
+from .jobs import (
+    BatchItem,
+    JobItem,
+    RemoteJob,
+    SubmissionUnknown,
+    WaitTimeout,
+    background,
+    submit_batch,
+)
+from .knowledge import (
+    Embeddings,
+    IndexStatus,
+    Knowledge,
+    StoreRef,
+    embed,
+    temporary_store,
+)
 from .model import (
     Completion,
     Delta,
-    Invocation,
+    Prompt,
     Request,
-    Route,
     StreamCollector,
-    assistant_payload,
     collect_stream,
 )
+from .provider import Provider, Route
 from .queue import RequestQueue
+from .realtime import VoiceEvent, VoiceSession, VoiceTool, realtime
+from .search import Hit, Page, Region, SearchResult, fetch, search
 from .transport import (
     Endpoint,
     message_result,
@@ -23,32 +74,98 @@ from .transport import (
     response_deltas,
 )
 from .usage import combine_usage, usage_tokens
+from .video import Clip, Frame, LocalVideo, Segment, analyze_video
 
 __all__ = [
+    "Answer",
+    "Artifact",
+    "BatchItem",
+    "Citation",
     "Client",
     "ClientPool",
+    "Clip",
+    "CodeInterpreter",
     "Completion",
+    "Decision",
     "Delta",
+    "Discovery",
+    "Document",
+    "Embeddings",
     "Endpoint",
+    "FileRef",
+    "Frame",
+    "Hit",
+    "HostedCall",
+    "HostedTool",
+    "IndexStatus",
     "InferenceError",
     "Invocation",
+    "JobItem",
+    "Knowledge",
+    "LocalVideo",
+    "Media",
     "ModelCapabilities",
+    "OCRPage",
+    "OwnedFile",
+    "Page",
+    "Part",
+    "Probability",
+    "Prompt",
+    "Provider",
     "ProviderUnavailableError",
+    "Question",
+    "Region",
+    "RemoteJob",
     "Request",
     "RequestQueue",
     "Route",
+    "SearchResult",
+    "Segment",
+    "Source",
+    "StoreRef",
     "StreamCollector",
+    "SubmissionUnknown",
+    "Text",
+    "Tool",
+    "Transcript",
     "Transport",
+    "Turn",
+    "VideoEvidence",
+    "VideoRead",
+    "VoiceEvent",
+    "VoiceSession",
+    "VoiceTool",
+    "WaitTimeout",
+    "analyze_video",
     "assistant_payload",
+    "background",
     "classify_llm_error",
+    "code_interpreter",
     "collect_stream",
     "combine_usage",
     "complete",
+    "decide",
+    "delete_file",
+    "embed",
+    "fetch",
+    "file_info",
+    "image",
+    "image_generation",
     "message_result",
     "model_capabilities",
     "new_client",
+    "ocr",
+    "realtime",
     "request_completion",
     "request_params",
     "response_deltas",
+    "search",
+    "submit_batch",
+    "synthesize",
+    "temporary_file",
+    "temporary_store",
+    "transcribe",
+    "upload",
     "usage_tokens",
+    "web_search",
 ]

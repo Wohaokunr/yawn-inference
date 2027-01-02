@@ -4,24 +4,29 @@ from __future__ import annotations
 
 import asyncio
 import json
-import logging
 import time
 import warnings
 from collections.abc import AsyncIterator, Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal
-from urllib.parse import urlsplit
+from typing import TYPE_CHECKING, Any, Literal
+
+if TYPE_CHECKING:
+    from typing_extensions import Self
+
+    from .client import Client
+    from .files import Document
+    from .search import Hit, Page, Region, SearchResult
 
 import anyio
 import httpx
 
 from .capabilities import ModelCapabilities
+from .content import safe_url
 from .errors import InferenceError
 from .usage import usage_tokens
 
-logger = logging.getLogger(__name__)
 ParseMode = Literal["text_recognition", "rich_layout_recognition"]
 
 BASE_URL = "https://api.deepseek.com"
@@ -30,15 +35,40 @@ PROVIDER = "@deepseek"
 REFUSAL = "这条请求未通过内容审核。"
 _REFUSAL_MARKER = "content exists risk"
 _BAD_REQUEST = 400
-MAX_FILE_BYTES = 16 * 1024 * 1024
+MAX_FILE_BYTES = 100 * 1024 * 1024
 MAX_AUDIO_BYTES = 8 * 1024 * 1024
-MAX_TTS_CHARS = 2_000
+MAX_TTS_CHARS = 10_000
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
-_MIN_WAV_HEADER = 44
 TRANSCRIPT_PREFIX = "〔本轮语音转写〕\n"
 _IMAGES = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
-_DOCUMENTS = {".pdf", ".doc", ".docx", ".ppt", ".pptx", ".bmp", ".tif", ".tiff"}
-_USER_DATA = {".txt", ".md", ".csv", ".json", ".xlsx", ".xls", ".epub", ".mobi"}
+_DOCUMENTS = {".pdf", ".doc", ".docx", ".ppt", ".pptx"}
+_SCAN_IMAGES = _IMAGES | {".bmp", ".tif", ".tiff"}
+_USER_DATA = {
+    ".txt",
+    ".md",
+    ".csv",
+    ".json",
+    ".xlsx",
+    ".xls",
+    ".epub",
+    ".mobi",
+    ".py",
+    ".js",
+    ".ts",
+    ".html",
+    ".css",
+    ".xml",
+    ".jsonl",
+    ".java",
+    ".c",
+    ".cpp",
+    ".go",
+    ".rs",
+    ".sh",
+    ".yaml",
+    ".yml",
+    ".log",
+}
 
 
 _EFFORT = {
@@ -147,9 +177,28 @@ def configure_generation(
         params["messages"][index] = {**message, "content": parts}
 
 
-class DeepSeekError(Exception):
+class DeepSeekError(InferenceError):
     def __init__(self, code: str, status: int = 502) -> None:
-        super().__init__(code)
+        kind = (
+            {
+                400: "bad_request",
+                401: "auth",
+                402: "quota",
+                403: "forbidden",
+                404: "not_found",
+                408: "timeout",
+                410: "expired",
+                413: "too_large",
+                429: "rate_limited",
+            }.get(status, "server")
+            if code.startswith("upstream_")
+            else code
+        )
+        super().__init__(
+            {"upstream_connection": "connection", "upstream_timeout": "timeout"}.get(
+                code, kind
+            )
+        )
         self.code = code
         self.status = status
 
@@ -158,8 +207,26 @@ def file_purpose(filename: str, mode: ParseMode) -> str:
     suffix = Path(filename).suffix.lower()
     if suffix in _IMAGES | _USER_DATA:
         return "user_data"
-    if suffix in _DOCUMENTS:
+    if suffix in _DOCUMENTS | _SCAN_IMAGES and mode in (
+        "text_recognition",
+        "rich_layout_recognition",
+    ):
         return mode
+    raise DeepSeekError("unsupported_file", 400)
+
+
+def upload_limit(filename: str, purpose: str) -> int:
+    suffix = Path(filename).suffix.lower()
+    if purpose == "user_data":
+        if suffix in _IMAGES:
+            return 64 * 1024**2
+        if suffix in _USER_DATA:
+            return 32 * 1024**2
+    elif purpose in {"text_recognition", "rich_layout_recognition"}:
+        if suffix in _SCAN_IMAGES:
+            return 64 * 1024**2
+        if suffix in _DOCUMENTS:
+            return MAX_FILE_BYTES
     raise DeepSeekError("unsupported_file", 400)
 
 
@@ -189,20 +256,6 @@ async def delete_image(client: Any, file_id: str) -> bool:
     with anyio.fail_after(5):
         result = await client.files.delete(file_id)
     return getattr(result, "deleted", None) is not False
-
-
-def safe_url(value: Any) -> bool:
-    if not isinstance(value, str):
-        return False
-    try:
-        url = urlsplit(value)
-        return (
-            url.scheme in {"http", "https"}
-            and bool(url.hostname)
-            and url.username is None
-        )
-    except ValueError:
-        return False
 
 
 @dataclass(slots=True)
@@ -288,9 +341,7 @@ async def _check_status(response: httpx.Response) -> None:
                 if is_input_refusal(status, chunk.decode("utf-8", errors="replace")):
                     raise DeepSeekError("content_filter", _BAD_REQUEST)
                 break
-        raise DeepSeekError(
-            f"upstream_{status}", status if status in {400, 413, 429} else 502
-        )
+        raise DeepSeekError(f"upstream_{status}", status)
 
 
 def asr_audio_filename(data: bytes) -> str | None:
@@ -307,7 +358,9 @@ class DeepSeekClient:
         self,
         key: str,
         *,
+        base_url: str = BASE_URL,
         transport: httpx.AsyncBaseTransport | None = None,
+        proxy: str | None = None,
         slots: asyncio.Semaphore | None = None,
         on_request: Callable[[str, str, float], None] | None = None,
         on_error: Callable[[str, str], None] | None = None,
@@ -318,7 +371,33 @@ class DeepSeekClient:
         self._on_error = on_error
         self._on_usage = on_usage
         self._key = key
+        self._base_url = base_url
         self._transport = transport
+        self._proxy = proxy
+        self._http: httpx.AsyncClient | None = None
+
+    def _new_http(self) -> httpx.AsyncClient:
+        from .clients import new_http
+
+        return new_http(self._base_url, self._key, self._proxy, self._transport)
+
+    def _connect(self) -> None:
+        if self._http is None:
+            self._http = self._new_http()
+
+    async def __aenter__(self) -> Self:
+        self._connect()
+        return self
+
+    async def __aexit__(self, *args: object) -> None:
+        await self.close()
+
+    async def close(self) -> None:
+        from .clients import _finish_close
+
+        client, self._http = self._http, None
+        if client is not None:
+            await _finish_close(client.aclose())
 
     @asynccontextmanager
     async def _response(
@@ -336,14 +415,17 @@ class DeepSeekClient:
             with anyio.fail_after(timeout_seconds):
                 async with (
                     self._slots,
-                    httpx.AsyncClient(
-                        base_url=BASE_URL,
-                        headers={"Authorization": f"Bearer {self._key}"},
-                        timeout=httpx.Timeout(timeout_seconds, connect=8),
-                        follow_redirects=False,
-                        transport=self._transport,
+                    (
+                        nullcontext(self._http)
+                        if self._http is not None
+                        else self._new_http()
                     ) as client,
-                    client.stream(method, path, **kwargs) as response,
+                    client.stream(
+                        method,
+                        path,
+                        timeout=httpx.Timeout(timeout_seconds, connect=8),
+                        **kwargs,
+                    ) as response,
                 ):
                     await _check_status(response)
                     yield response
@@ -379,11 +461,20 @@ class DeepSeekClient:
     async def _json(self, operation: str, path: str, **kwargs: Any) -> dict[str, Any]:
         async with self._response(operation, path, **kwargs) as response:
             try:
-                result = json.loads(await self._bytes(response, MAX_RESPONSE_BYTES))
+                limit = MAX_FILE_BYTES if operation == "ocr" else MAX_RESPONSE_BYTES
+                result = json.loads(await self._bytes(response, limit))
             except (UnicodeError, ValueError) as exc:
                 raise DeepSeekError("invalid_response") from exc
             if not isinstance(result, dict):
                 raise DeepSeekError("invalid_response")
+            if "error" in result:
+                problem = result["error"]
+                if (
+                    isinstance(problem, dict)
+                    and problem.get("code") == "gateway_timeout_error"
+                ):
+                    raise DeepSeekError("upstream_timeout", 504)
+                raise DeepSeekError("upstream_error")
             return result
 
     async def chat(self, body: dict[str, Any]) -> ChatResult:
@@ -427,18 +518,33 @@ class DeepSeekClient:
         *,
         timeout_seconds: float = 150,
     ) -> str:
-        if not data or len(data) > MAX_FILE_BYTES:
-            raise DeepSeekError("invalid_file_size", 413)
         purpose = file_purpose(filename, mode)
+        if not data or len(data) > upload_limit(filename, purpose):
+            raise DeepSeekError("invalid_file_size", 413)
+        result = await self._upload(filename, data, purpose, 3600, timeout_seconds)
+        return result["id"]
+
+    async def _upload(
+        self,
+        filename: str,
+        data: bytes,
+        purpose: str,
+        ttl: int | None,
+        timeout: float = 150,
+    ) -> dict[str, Any]:
+        fields = {"purpose": purpose}
+        if ttl is not None:
+            fields.update(
+                {
+                    "expires_after[anchor]": "created_at",
+                    "expires_after[seconds]": str(ttl),
+                }
+            )
         result = await self._json(
             "files",
             "/files",
-            timeout_seconds=timeout_seconds,
-            data={
-                "purpose": purpose,
-                "expires_after[anchor]": "created_at",
-                "expires_after[seconds]": "3600",
-            },
+            timeout_seconds=timeout,
+            data=fields,
             files={"file": (filename, data)},
         )
         file_id = result.get("id")
@@ -448,20 +554,24 @@ class DeepSeekClient:
             or not file_id.replace("-", "").isalnum()
         ):
             raise DeepSeekError("invalid_file_id")
-        return file_id
+        return result
 
     async def delete(self, file_id: str) -> None:
-        try:
-            await self._json(
-                "file_delete", f"/files/{file_id}", method="DELETE", timeout_seconds=5
-            )
-        except DeepSeekError as exc:
-            logger.debug("DeepSeek 临时文件清理结果 %s", exc.code)
+        if not file_id.startswith("file-") or not file_id.replace("-", "").isalnum():
+            raise DeepSeekError("invalid_file_id")
+        result = await self._json(
+            "file_delete", f"/files/{file_id}", method="DELETE", timeout_seconds=5
+        )
+        if result.get("deleted") is not True or result.get("id") != file_id:
+            raise DeepSeekError("delete_unconfirmed")
 
     async def ocr(self, filename: str, data: bytes, mode: ParseMode) -> dict[str, Any]:
         if not data or len(data) > MAX_FILE_BYTES:
             raise DeepSeekError("invalid_file_size", 413)
-        if Path(filename).suffix.lower() not in _IMAGES | _DOCUMENTS:
+        if (
+            mode not in {"text_recognition", "rich_layout_recognition"}
+            or Path(filename).suffix.lower() not in _SCAN_IMAGES | _DOCUMENTS
+        ):
             raise DeepSeekError("unsupported_file", 400)
         return await self._json(
             "ocr",
@@ -476,6 +586,9 @@ class DeepSeekClient:
             raise DeepSeekError("invalid_audio_size", 413)
         if (name := asr_audio_filename(data)) is None:
             raise DeepSeekError("unsupported_audio", 400)
+        from .audio import _validate_recording
+
+        _validate_recording(name, data)
         return await self._json(
             "asr",
             "/v1/tools/asr",
@@ -486,31 +599,179 @@ class DeepSeekClient:
     async def tts(
         self, text: str, voice: str = "stella", *, timeout_seconds: float = 60
     ) -> bytes:
+        from .audio import _deepseek_speech
+
+        return (
+            await _deepseek_speech(
+                self, text, voice, "wav", True, None, timeout_seconds
+            )
+        ).data
+
+
+def _search_hit(row: dict[str, Any]) -> Hit:
+    from .content import Artifact, Source, Text
+    from .search import Hit, _link
+
+    url = _link(row.get("url"))
+    if not url:
+        raise InferenceError("invalid_source")
+    source = Source(url, row.get("title") or "", row.get("snippet") or "")
+    parts: list[Text | Artifact] = []
+    content = row.get("content", "")
+    if isinstance(content, str):
+        if content:
+            parts.append(Text(content))
+    elif isinstance(content, list):
+        for item in content:
+            if item.get("type") == "text":
+                parts.append(Text(item["text"]))
+            elif item.get("type") == "image":
+                parts.append(
+                    Artifact(
+                        "image",
+                        "search",
+                        source=source,
+                        original_url=_link(item.get("img_url")),
+                        caption=item.get("img_alt") or "",
+                    )
+                )
+            else:
+                raise InferenceError("invalid_search_result")
+    else:
+        raise InferenceError("invalid_search_result")
+    picture = None
+    if isinstance(image := row.get("image"), dict):
+        picture = Artifact(
+            "image",
+            "search",
+            source=source,
+            original_url=_link(image.get("originurl")),
+            url=_link(image.get("url")),
+            thumbnail=_link(image.get("thumbnail_url")),
+            caption=image.get("image_alt") or "",
+            expires_at=int(time.time()) + 7 * 86400,
+        )
+    return Hit(
+        source,
+        tuple(parts),
+        picture,
+        row.get("summary") or "",
+        row.get("rerank_score"),
+        row.get("authority"),
+        row.get("date"),
+        row.get("site_name"),
+    )
+
+
+def search_body(
+    query: str | None,
+    image: bytes | str | None,
+    images: bool,
+    region: Region | None,
+    limit: int,
+    content: bool,
+    question: str | None,
+) -> dict[str, Any]:
+    from base64 import b64encode
+    from dataclasses import asdict
+
+    from .search import _link
+
+    if limit > 50 or (region and image is None):
+        raise InferenceError("bad_request")
+    kind = (
+        "image_to_image" if image is not None else "text_to_image" if images else "text"
+    )
+    data: dict[str, Any] = {"type": kind, "count": limit, "need_content": content}
+    for key, value in (("query", query), ("ori_question", question)):
+        if value is not None:
+            if not value.strip() or len(value) > 10000:
+                raise InferenceError("invalid_query")
+            data[key] = value
+    if image is not None:
+        if isinstance(image, bytes) and 0 < len(image) <= 32 * 1024 * 1024:
+            data["image"] = {"base64": b64encode(image).decode("ascii")}
+        elif isinstance(image, str) and _link(image):
+            data["image"] = {"url": image}
+        else:
+            raise InferenceError("invalid_image")
+        if region:
+            data["image"] = {**data["image"], "region": asdict(region)}
+    elif query is None:
+        raise InferenceError("missing_query")
+    return data
+
+
+def search_result(raw: dict[str, Any], kind: str) -> SearchResult:
+    from .search import SearchResult
+
+    if raw.get("type") != kind or not isinstance(raw.get("results"), list):
+        raise InferenceError("invalid_search_result")
+    usage = {
+        "searches" if kind == "text" else "image_searches": int(bool(raw["results"]))
+    }
+    try:
+        hits = tuple(_search_hit(row) for row in raw["results"])
+    except InferenceError as exc:
+        raise InferenceError(exc.kind, usage=usage) from None
+    except (TypeError, KeyError, AttributeError):
+        raise InferenceError("invalid_search_result", usage=usage) from None
+    return SearchResult(hits, usage)
+
+
+async def direct_search(client: Client, body: dict[str, Any]) -> SearchResult:
+    raw = await client._native()._json("search", "/v1/tools/search", json=body)
+    return search_result(raw, body["type"])
+
+
+async def direct_fetch(client: Client, url: str) -> Page:
+    from .content import Source
+    from .search import Page
+
+    raw = await client._native()._json("fetch", "/v1/tools/fetch", json={"url": url})
+    text = raw.get("content")
+    if not isinstance(text, str) or not text.strip():
+        raise InferenceError("not_found")
+    return Page(Source(url, raw.get("title") or ""), text, {"fetches": 1})
+
+
+async def recognize(
+    client: Client, file: Path | bytes, name: str, purpose: ParseMode
+) -> Document:
+    from .files import Document, OCRPage, _read
+
+    name, data = await _read(file, name, MAX_FILE_BYTES)
+    result = await client._do(lambda: client._native().ocr(name, data, purpose))
+    rows = result.get("pages")
+    if (
+        not isinstance(rows, list)
+        or not 0 < len(rows) <= 1000
+        or type(result.get("page_count")) is not int
+        or result["page_count"] != len(rows)
+        or result.get("purpose") != purpose
+        or not isinstance(result.get("id"), str)
+        or not result["id"]
+    ):
+        raise InferenceError("invalid_ocr")
+    pages = []
+    for row in rows:
         if (
-            not text.strip()
-            or len(text) > MAX_TTS_CHARS
-            or voice not in {"stella", "tide"}
+            not isinstance(row, dict)
+            or "index" not in row
+            or "text" not in row
+            or row.get("finish_reason")
+            not in (
+                "length",
+                "stop",
+            )
         ):
-            raise DeepSeekError("invalid_tts_input", 400)
-        async with self._response(
-            "tts",
-            "/v1/tools/tts",
-            timeout_seconds=timeout_seconds,
-            json={
-                "text": text,
-                "voice_id": voice,
-                "format": "wav",
-                "filter_markdown": True,
-            },
-        ) as response:
-            data = await self._bytes(response, MAX_AUDIO_BYTES)
-            if (
-                len(data) < _MIN_WAV_HEADER
-                or data[:4] != b"RIFF"
-                or data[8:12] != b"WAVE"
-            ):
-                raise DeepSeekError("invalid_audio_response")
-            size = int.from_bytes(data[4:8], "little")
-            if size not in {0, 0xFFFFFFFF} and size + 8 > len(data):
-                raise DeepSeekError("audio_interrupted")
-            return data
+            raise InferenceError("invalid_ocr")
+        page = OCRPage(row["index"], row["text"], row["finish_reason"])
+        if page.index >= len(rows):
+            raise InferenceError("invalid_ocr")
+        pages.append(page)
+    usage = {
+        "ocr_pages": len(rows),
+        **{"reference_" + k: v for k, v in usage_tokens(result).items()},
+    }
+    return Document(result["id"], tuple(pages), purpose, usage)
